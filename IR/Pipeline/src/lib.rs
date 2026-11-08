@@ -79,6 +79,8 @@ impl Optimizer {
 			&& self.common_node_eliminator.run(region.nodes_mut());
 		changed |= optimizations.forward_loads_along_chain
 			&& memory_chain::forward_loads(region.nodes_mut());
+		changed |= optimizations.hoist_loads_from_branches
+			&& memory_chain::hoist_loads_from_branches(region.nodes_mut());
 		changed |= optimizations.eliminate_dead_stores
 			&& memory_chain::eliminate_dead_stores(region.nodes_mut());
 		changed |=

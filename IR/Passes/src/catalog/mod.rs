@@ -298,6 +298,15 @@ define_optimizations!(
 		"Replace the i64 table [1, 0] with a widened complemented predicate."
 	),
 	(
+		[MatchOutputReducer],
+		reduce_select_with_comparison,
+		ReduceSelectWithComparison,
+		"reduce-select-with-comparison",
+		Three,
+		MatchTruthTables,
+		"Reduce a two-way match choosing between 0 or 1 and a comparison of its arguments to Boolean operations."
+	),
+	(
 		[Isle, MatchOutputReducer],
 		reduce_i32_truth_table_with_xor,
 		ReduceI32TruthTableWithXor,
@@ -394,7 +403,16 @@ define_optimizations!(
 		"forward-loads-along-chain",
 		Two,
 		MemoryForwarding,
-		"Forward a load from the most recent store to the same bytes along its memory's fence chain."
+		"Forward a load from the most recent store or load of the same bytes along its memory's fence chain."
+	),
+	(
+		[],
+		hoist_loads_from_branches,
+		HoistLoadsFromBranches,
+		"hoist-loads-from-branches",
+		Two,
+		ControlMotion,
+		"Hoist a branch load of a match argument's memory into the surrounding region when it cannot add a trap."
 	),
 	(
 		[],

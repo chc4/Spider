@@ -1,4 +1,5 @@
-//! Store-to-load forwarding and dead-store elimination along a memory's fence chain.
+//! Load forwarding (from stores and earlier loads, within a region and into match branches)
+//! and dead-store elimination along a memory's fence chain.
 //!
 //! The WebAssembly lifter emits every access as
 //!
@@ -24,13 +25,15 @@
 //! memory value at a constant offset. Anything else (a call, a cell write, a region
 //! boundary, an access at an unknown offset or of another memory value) stops the walk.
 
-use core::iter;
+use alloc::sync::Arc;
+use core::{iter, mem};
 
 use hashbrown::HashMap;
 use ir_graph::{
 	Link, Node,
+	region::{Branch, Match},
 	operation::{
-		Identity, LoadType, MemoryLoad, MemoryStore, StoreType,
+		Extract, Fence, Identity, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType,
 		integer::{BinaryOperation, BinaryOperator, Type},
 	},
 	tracer::identity_source,
@@ -190,6 +193,8 @@ enum Sibling {
 	Transparent,
 	/// A load overlapping the target bytes.
 	Reads,
+	/// A load of exactly the target bytes (same width, so the same kind).
+	Same(u32),
 	/// A store to exactly the target bytes.
 	Writes(u32),
 	/// Anything else.
@@ -213,6 +218,7 @@ fn classify(nodes: &[Node], link: Link, memory: Link, target: &Access) -> Siblin
 		return Sibling::Opaque;
 	}
 	match kind {
+		Kind::Load(_) if other.same_bytes(target) => Sibling::Same(link.0),
 		Kind::Load(_) if other.overlaps(target) => Sibling::Reads,
 		Kind::Store if other.same_bytes(target) => Sibling::Writes(link.0),
 		Kind::Store if other.overlaps(target) => Sibling::Opaque,
@@ -240,7 +246,88 @@ fn fence_sources(nodes: &[Node], link: Link) -> Option<Vec<Link>> {
 	Some((0..fence.sources.len()).map(|slot| fence.sources[slot]).collect())
 }
 
-/// Forwards each load from the most recent store to the same bytes on its memory's chain.
+/// Where a load's bytes were last defined on its chain.
+enum Source {
+	/// A store of exactly those bytes; its value needs the load's mask.
+	Store(u32),
+	/// A load of exactly those bytes; its value is already the load's result.
+	Load(u32),
+}
+
+/// The outcome of walking a memory chain back from an access.
+enum Walk {
+	/// The most recent definition of the bytes.
+	Found(Source),
+	/// The chain reached this region's argument port with nothing that touched the bytes.
+	Boundary(u16),
+	/// Something the walk does not understand.
+	Unknown,
+}
+
+fn walk_back(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access) -> Walk {
+	// `current` is the memory value the access reads: a fence output port
+	let mut current = access.memory;
+	for _ in 0..WALK_LIMIT {
+		if current.0 == Branch::ARGUMENTS_ID && matches!(node_at(nodes, current), Node::BranchArguments(_)) {
+			return Walk::Boundary(current.1);
+		}
+		let Some(sources) = fence_sources(nodes, current) else {
+			return Walk::Unknown;
+		};
+		let port = usize::from(current.1);
+		let previous = identity_source(nodes, sources[port]);
+		if !all_ordered_by(nodes, accesses, previous, &sources) {
+			return Walk::Unknown;
+		}
+		let mut found = None;
+		for (slot, &sibling) in sources.iter().enumerate() {
+			if slot == port {
+				continue;
+			}
+			let source = match classify(nodes, sibling, previous, access) {
+				Sibling::Transparent | Sibling::Reads => continue,
+				Sibling::Writes(store) => Source::Store(store),
+				Sibling::Same(load) => Source::Load(load),
+				Sibling::Opaque => return Walk::Unknown,
+			};
+			// two definitions joined by one fence are unordered
+			if found.replace(source).is_some() {
+				return Walk::Unknown;
+			}
+		}
+		if let Some(source) = found {
+			return Walk::Found(source);
+		}
+		current = previous;
+	}
+	Walk::Unknown
+}
+
+/// The value a load of the bytes would produce, added to `nodes` if it needs masking.
+fn materialize(nodes: &mut Vec<Node>, source: &Source, mask: Option<i32>) -> Option<Link> {
+	match *source {
+		Source::Load(load) => Some(Link(load, 0)),
+		Source::Store(store) => {
+			let Node::MemoryStore(store) = &nodes[index(store)] else {
+				return None;
+			};
+			let stored = store.source;
+			Some(mask.map_or(stored, |mask| {
+				let mask = Node::add_i32_into(nodes, mask);
+				BinaryOperation::add_into(nodes, stored, mask, Type::I32, BinaryOperator::And)
+			}))
+		}
+	}
+}
+
+/// The load's replacement: the forwarded value, and its buffer read's ordering as state.
+fn forwarded(value: Link, buffer: u32) -> Node {
+	Node::Identity(Identity {
+		sources: [value, Link(buffer, 1)].into_iter().collect(),
+	})
+}
+
+/// Forwards each load from the most recent store or load of the same bytes on its chain.
 ///
 /// # Panics
 ///
@@ -253,51 +340,205 @@ pub fn forward_loads(nodes: &mut Vec<Node>) -> bool {
 		let Some((access, Kind::Load(mask))) = access_of(nodes, id) else {
 			continue;
 		};
-		let Some(stored) = store_before(nodes, &accesses, &access) else {
+		let Walk::Found(source) = walk_back(nodes, &accesses, &access) else {
 			continue;
 		};
-		let value = mask.map_or(stored, |mask| {
-			let mask = Node::add_i32_into(nodes, mask);
-			BinaryOperation::add_into(nodes, stored, mask, Type::I32, BinaryOperator::And)
-		});
-		// the load's state carried only the ordering of its buffer read
-		let sources = [value, Link(access.buffer, 1)].into_iter().collect();
-		nodes[id] = Node::Identity(Identity { sources });
+		let Some(value) = materialize(nodes, &source, mask) else {
+			continue;
+		};
+		nodes[id] = forwarded(value, access.buffer);
 		changed = true;
 	}
 	changed
 }
 
-fn store_before(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access) -> Option<Link> {
-	// `current` is the memory value the load reads: a fence output port
-	let mut current = access.memory;
-	for _ in 0..WALK_LIMIT {
-		let sources = fence_sources(nodes, current)?;
-		let port = usize::from(current.1);
-		let previous = identity_source(nodes, sources[port]);
-		if !all_ordered_by(nodes, accesses, previous, &sources) {
-			return None;
-		}
-		let mut writer = None;
-		for (slot, &sibling) in sources.iter().enumerate() {
-			if slot == port {
-				continue;
-			}
-			match classify(nodes, sibling, previous, access) {
-				Sibling::Transparent | Sibling::Reads => {}
-				Sibling::Writes(store) if writer.is_none() => writer = Some(store),
-				Sibling::Writes(_) | Sibling::Opaque => return None,
-			}
-		}
-		if let Some(store) = writer {
-			let Node::MemoryStore(store) = &nodes[index(store)] else {
-				return None;
-			};
-			return Some(store.source);
-		}
-		current = previous;
+/// A branch load that reads its bytes straight from a branch argument.
+struct Candidate {
+	branch: usize,
+	load: u32,
+	buffer: u32,
+	kind: LoadType,
+}
+
+/// Bytes read through one match argument: (argument port, field, offset, width).
+type Bytes = (u16, u32, i64, i64);
+
+/// The loads in one branch whose chain reaches the branch arguments untouched.
+fn branch_candidates(nodes: &[Node], branch: usize) -> Vec<(Bytes, Candidate)> {
+	let accesses = accesses_by_memory(nodes);
+	// a hoisted load stays in its finalized branch, dead, until trimming; never hoist it again
+	let mut referenced = alloc::vec![false; nodes.len()];
+	for node in nodes {
+		node.for_each_outer(|link| referenced[index(link.0)] = true);
 	}
-	None
+	let mut found = Vec::new();
+	for load in 0..nodes.len() {
+		if !referenced[load] {
+			continue;
+		}
+		let Some((access, Kind::Load(_))) = access_of(nodes, load) else {
+			continue;
+		};
+		let Node::MemoryLoad(MemoryLoad { kind, .. }) = nodes[load] else {
+			continue;
+		};
+		let Walk::Boundary(port) = walk_back(nodes, &accesses, &access) else {
+			continue;
+		};
+		let candidate = Candidate {
+			branch,
+			load: u32::try_from(load).unwrap(),
+			buffer: access.buffer,
+			kind,
+		};
+		found.push(((port, access.field, access.offset, access.width), candidate));
+	}
+	found
+}
+
+/// Every hoistable branch load of the match, grouped by the bytes it reads.
+fn hoist_candidates(matcher: &Match) -> Vec<(Bytes, Vec<Candidate>)> {
+	let mut grouped: HashMap<Bytes, Vec<Candidate>> = HashMap::new();
+	for (index, branch) in matcher.branches.iter().enumerate() {
+		let found = branch_candidates(&branch.lock().nodes, index);
+		for (bytes, candidate) in found {
+			grouped.entry(bytes).or_default().push(candidate);
+		}
+	}
+	let mut grouped: Vec<_> = grouped.into_iter().collect();
+	grouped.sort_unstable_by_key(|(bytes, _)| *bytes);
+	grouped
+}
+
+/// How many times each link is read in `nodes`.
+fn use_counts(nodes: &[Node]) -> HashMap<Link, usize> {
+	let mut counts: HashMap<Link, usize> = HashMap::new();
+	for node in nodes {
+		node.for_each_outer(|link| *counts.entry(link).or_default() += 1);
+	}
+	counts
+}
+
+/// Emits the load on `memory` in this region; returns its value and the fenced memory value.
+fn emit_load(nodes: &mut Vec<Node>, memory: Link, bytes: Bytes, kind: LoadType) -> Option<(Link, Link)> {
+	let (_, field, byte_offset, _) = bytes;
+	let raw_offset = u32::try_from(byte_offset).ok()?;
+	let content = Extract::add_into(nodes, memory, field);
+	let (buffer, buffer_state) = MutableGet::add_into(nodes, content);
+	let offset_link = Node::add_i32_into(nodes, raw_offset.cast_signed());
+	let location = Location {
+		reference: buffer,
+		offset: offset_link,
+	};
+	let (value, state) = MemoryLoad::add_into(nodes, location, kind);
+	let fenced = Fence::add_into(nodes, [memory, buffer_state, state].into_iter().collect());
+	Some((value, Link(fenced, 0)))
+}
+
+/// Points a finalized branch's users of `load` at argument `port`; the load is left dead.
+fn rewire_load(nodes: &mut [Node], candidate: &Candidate, port: u16) {
+	let value = Link(candidate.load, 0);
+	let state = Link(candidate.load, MemoryLoad::STATE_PORT);
+	let rewire = |link: &mut Link| {
+		if *link == value {
+			*link = Link(Branch::ARGUMENTS_ID, port);
+		} else if *link == state {
+			*link = Link(candidate.buffer, 1);
+		}
+	};
+	for node in nodes {
+		node.for_each_mut_outer(rewire);
+	}
+}
+
+/// Hoists one group of branch loads; returns whether it did.
+fn hoist(nodes: &mut Vec<Node>, matcher: &mut Match, context: &Context, bytes: Bytes, loads: &[Candidate]) -> bool {
+	let (port, field, byte_offset, width) = bytes;
+	let memory = matcher.arguments[usize::from(port)];
+	if context.uses.get(&memory).copied() != Some(1) {
+		return false;
+	}
+	let mut covered: Vec<usize> = loads.iter().map(|candidate| candidate.branch).collect();
+	covered.dedup();
+	let anticipated = covered.len() == matcher.branches.len();
+	let outer = Access {
+		memory: identity_source(nodes, memory),
+		buffer: 0,
+		field,
+		offset: byte_offset,
+		width,
+	};
+	let accessed = matches!(walk_back(nodes, &context.accesses, &outer), Walk::Found(_));
+	if !anticipated && !accessed {
+		return false;
+	}
+	let Some((value, fenced)) = emit_load(nodes, memory, bytes, loads[0].kind) else {
+		return false;
+	};
+	matcher.arguments[usize::from(port)] = fenced;
+	let added = matcher.argument_count();
+	matcher.arguments.push(value);
+	for branch in &matcher.branches {
+		branch.lock().set_argument_count(added + 1);
+	}
+	for candidate in loads {
+		rewire_load(&mut matcher.branches[candidate.branch].lock().nodes, candidate, added);
+	}
+	true
+}
+
+/// Facts about this region computed once per pass run.
+struct Context {
+	accesses: HashMap<Link, Vec<Link>>,
+	uses: HashMap<Link, usize>,
+}
+
+/// Moves the match at `id` to the end (after the hoisted loads it now reads), leaving an
+/// identity of its outputs in place.
+fn move_last(nodes: &mut Vec<Node>, id: usize, result_count: u16) {
+	let moved = u32::try_from(nodes.len()).unwrap();
+	let node = mem::take(&mut nodes[id]);
+	nodes.push(node);
+	nodes[id] = Node::Identity(Identity {
+		sources: (0..result_count).map(|port| Link(moved, port)).collect(),
+	});
+}
+
+/// Hoists loads out of a match's branches when that cannot add a trap.
+///
+/// The loaded value becomes a new match argument and region-local forwarding then
+/// deduplicates it. A load is hoisted when its chain reaches the branch arguments untouched,
+/// the memory value feeds only the match, and either every branch performs the load or this
+/// region already accessed the same bytes on that chain (memory never shrinks).
+///
+/// # Panics
+///
+/// Panics if a node index does not fit in `u32`, which the graph never produces.
+#[must_use = "propagate whether this pass changed the graph"]
+pub fn hoist_loads_from_branches(nodes: &mut Vec<Node>) -> bool {
+	let context = Context {
+		accesses: accesses_by_memory(nodes),
+		uses: use_counts(nodes),
+	};
+	let mut changed = false;
+	for id in 0..nodes.len() {
+		let Node::Match(matcher) = &nodes[id] else {
+			continue;
+		};
+		let matcher = Arc::clone(matcher);
+		let mut guard = matcher.lock();
+		let mut hoisted = false;
+		for (bytes, loads) in hoist_candidates(&guard) {
+			hoisted |= hoist(nodes, &mut guard, &context, bytes, &loads);
+		}
+		let result_count = guard.result_count();
+		drop(guard);
+		if hoisted {
+			move_last(nodes, id, result_count);
+			changed = true;
+		}
+	}
+	changed
 }
 
 /// Removes each store whose bytes are stored again before anything can read them.
@@ -386,7 +627,7 @@ fn overwritten(nodes: &[Node], users: &[Vec<(u32, Link)>], accesses: &HashMap<Li
 			match classify(nodes, sibling, memory, store) {
 				Sibling::Transparent => {}
 				Sibling::Writes(_) => stored_again = true,
-				Sibling::Reads | Sibling::Opaque => return false,
+				Sibling::Reads | Sibling::Same(_) | Sibling::Opaque => return false,
 			}
 		}
 		if stored_again {
@@ -402,9 +643,10 @@ mod tests {
 	use ir_graph::{
 		Link, Node,
 		operation::{Aggregate, Extract, Fence, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType},
+		region::Match,
 	};
 
-	use super::{eliminate_dead_stores, forward_loads};
+	use super::{eliminate_dead_stores, forward_loads, hoist_loads_from_branches};
 
 	/// The lifter's access shape: buffer read, access, fence joining the memory value.
 	fn store(nodes: &mut Vec<Node>, memory: Link, offset: i32, value: Link, kind: StoreType) -> Link {
@@ -504,6 +746,111 @@ mod tests {
 		let (loaded, _) = load(&mut nodes, m1, 0x10, LoadType::I32_U16);
 		let _ = forward_loads(&mut nodes);
 		assert!(is_load(&nodes, loaded));
+	}
+
+	#[test]
+	fn forwards_repeated_load() {
+		let (mut nodes, m0) = setup();
+		let (_, m1) = load(&mut nodes, m0, 0x10, LoadType::I32_U16);
+		let (loaded, _) = load(&mut nodes, m1, 0x10, LoadType::I32_U16);
+		assert!(forward_loads(&mut nodes));
+		assert!(!is_load(&nodes, loaded));
+	}
+
+	type Body = fn(&mut Vec<Node>, Link) -> Link;
+
+	/// An if/else on `memory`; each branch runs its body on the branch's memory argument.
+	fn branches(nodes: &mut Vec<Node>, memory: Link, on_false: Body, on_true: Body) {
+		let condition = Node::add_i32_into(nodes, 1);
+		let _ = Match::add_if_into(
+			nodes,
+			alloc::vec![memory],
+			condition,
+			|inner, arguments| alloc::vec![on_false(inner, Link(arguments, 0))],
+			|inner, arguments| alloc::vec![on_true(inner, Link(arguments, 0))],
+		);
+	}
+
+	fn nothing(_: &mut Vec<Node>, memory: Link) -> Link {
+		memory
+	}
+
+	fn read(inner: &mut Vec<Node>, memory: Link) -> Link {
+		load(inner, memory, 0x10, LoadType::I32_U16).1
+	}
+
+	/// Branch loads still referenced on any port (hoisted ones are left dead for trimming).
+	fn used_branch_loads(nodes: &[Node]) -> usize {
+		let Some(Node::Match(matcher)) = nodes.iter().find(|node| matches!(node, Node::Match(_))) else {
+			unreachable!("the test builds one match")
+		};
+		let matcher = matcher.lock();
+		matcher
+			.branches
+			.iter()
+			.map(|branch| {
+				let branch = branch.lock();
+				(0..branch.nodes.len())
+					.filter(|&id| {
+						let load = u32::try_from(id).unwrap();
+						matches!(branch.nodes[id], Node::MemoryLoad(_))
+							&& branch.nodes.iter().any(|node| {
+								let mut used = false;
+								node.for_each_outer(|link| used |= link.0 == load);
+								used
+							})
+					})
+					.count()
+			})
+			.sum()
+	}
+
+	#[test]
+	fn hoists_load_known_in_parent() {
+		let (mut nodes, m0) = setup();
+		let (_, m1) = load(&mut nodes, m0, 0x10, LoadType::I32_U16);
+		branches(&mut nodes, m1, nothing, read);
+		assert!(hoist_loads_from_branches(&mut nodes));
+		assert_eq!(used_branch_loads(&nodes), 0);
+	}
+
+	#[test]
+	fn hoists_load_every_branch_performs() {
+		let (mut nodes, m0) = setup();
+		branches(&mut nodes, m0, read, read);
+		assert!(hoist_loads_from_branches(&mut nodes));
+		assert_eq!(used_branch_loads(&nodes), 0);
+	}
+
+	#[test]
+	fn hoisting_reaches_a_fixpoint() {
+		// the hoisted load is left dead in its branch; it must not be hoisted again
+		let (mut nodes, m0) = setup();
+		branches(&mut nodes, m0, read, read);
+		assert!(hoist_loads_from_branches(&mut nodes));
+		assert!(!hoist_loads_from_branches(&mut nodes));
+	}
+
+	#[test]
+	fn keeps_speculative_load() {
+		// only one branch loads and nothing proves the bytes are in bounds
+		let (mut nodes, m0) = setup();
+		branches(&mut nodes, m0, nothing, read);
+		assert!(!hoist_loads_from_branches(&mut nodes));
+		assert_eq!(used_branch_loads(&nodes), 1);
+	}
+
+	#[test]
+	fn keeps_branch_load_after_branch_store() {
+		let (mut nodes, m0) = setup();
+		let (_, m1) = load(&mut nodes, m0, 0x10, LoadType::I32_U16);
+		branches(&mut nodes, m1, nothing, |inner, memory| {
+			let five = Node::add_i32_into(inner, 5);
+			let stored = store(inner, memory, 0x10, five, StoreType::I32_I16);
+			load(inner, stored, 0x10, LoadType::I32_U16).1
+		});
+		assert!(!hoist_loads_from_branches(&mut nodes));
+		assert_eq!(used_branch_loads(&nodes), 1);
 	}
 
 	#[test]

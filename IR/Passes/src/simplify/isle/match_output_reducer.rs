@@ -5,7 +5,10 @@ use parking_lot::Mutex;
 
 use ir_graph::{
 	Link, Node,
-	operation::Identity,
+	operation::{
+		Identity,
+		integer::{BinaryOperation, BinaryOperator, CompareOperation, CompareOperator, Type},
+	},
 	region::{Branch, Match},
 	tracer::identity_source,
 };
@@ -24,6 +27,7 @@ enum IntegerConstant {
 
 struct BinaryMatch {
 	predicate: Link,
+	arguments: Vec<Link>,
 	result_count: u16,
 	on_false: Arc<Mutex<Branch>>,
 	on_true: Arc<Mutex<Branch>>,
@@ -52,6 +56,36 @@ impl IntegerConstant {
 }
 
 impl BinaryMatch {
+	/// `p ? k : E` or `p ? E : k` for a 0/1 constant `k` and an argument comparison `E`:
+	/// `p ? 0 : E` = `!p & E`, `p ? 1 : E` = `p | E`, `p ? E : 0` = `p & E`, `p ? E : 1` = `!p | E`.
+	fn reduce_select_with_comparison(&self, nodes: &mut Vec<Node>, output_port: u16) -> Option<Link> {
+		let (constant, comparison, constant_on_true) = match (
+			IntegerConstant::at(&self.on_false, output_port),
+			IntegerConstant::at(&self.on_true, output_port),
+		) {
+			(Some(IntegerConstant::I32(constant)), None) => {
+				(constant, ArgumentComparison::at(&self.on_true, output_port)?, false)
+			}
+			(None, Some(IntegerConstant::I32(constant))) => {
+				(constant, ArgumentComparison::at(&self.on_false, output_port)?, true)
+			}
+			(Some(_) | None, Some(_) | None) => return None,
+		};
+		if !matches!(constant, 0_i32 | 1_i32) {
+			return None;
+		}
+		let compared = comparison.build(nodes, &self.arguments);
+		let zero = Node::add_i32_into(nodes, 0_i32);
+		let taken = if constant_on_true == (constant == 1_i32) {
+			CompareOperator::NotEqual
+		} else {
+			CompareOperator::Equal
+		};
+		let predicate = CompareOperation::add_into(nodes, self.predicate, zero, Type::I32, taken);
+		let combine = if constant == 0_i32 { BinaryOperator::And } else { BinaryOperator::Or };
+		Some(BinaryOperation::add_into(nodes, predicate, compared, Type::I32, combine))
+	}
+
 	fn from_region(match_region: &Mutex<Match>) -> Option<Self> {
 		let guard = match_region.lock();
 		let [on_false, on_true] = guard.branches.as_slice() else {
@@ -60,6 +94,7 @@ impl BinaryMatch {
 
 		Some(Self {
 			predicate: guard.condition,
+			arguments: guard.arguments.clone(),
 			result_count: guard.result_count(),
 			on_false: Arc::clone(on_false),
 			on_true: Arc::clone(on_true),
@@ -72,6 +107,11 @@ impl BinaryMatch {
 		optimizations: &Optimizations,
 		output_port: u16,
 	) -> Option<Link> {
+		if optimizations.reduce_select_with_comparison
+			&& let Some(reduced) = self.reduce_select_with_comparison(nodes, output_port)
+		{
+			return Some(reduced);
+		}
 		match (
 			IntegerConstant::at(&self.on_false, output_port)?,
 			IntegerConstant::at(&self.on_true, output_port)?,
@@ -102,6 +142,62 @@ impl BinaryMatch {
 		}
 	}
 }
+
+/// An i32 comparison whose operands are match arguments or constants, which can therefore
+/// be rebuilt (and, being pure and trap-free, evaluated unconditionally) outside the match.
+struct ArgumentComparison {
+	lhs: Operand,
+	rhs: Operand,
+	operator: CompareOperator,
+}
+
+#[derive(Clone, Copy)]
+enum Operand {
+	Argument(usize),
+	Constant(i32),
+}
+
+impl ArgumentComparison {
+	fn at(branch: &Mutex<Branch>, output_port: u16) -> Option<Self> {
+		let guard = branch.lock();
+		let nodes = &guard.nodes;
+		let source = identity_source(nodes, guard.results().sources[usize::from(output_port)]);
+		let Node::IntegerCompareOperation(compare) = &nodes[usize::try_from(source.0).unwrap()] else {
+			return None;
+		};
+		if compare.kind != Type::I32 {
+			return None;
+		}
+		let operand = |link: Link| {
+			let link = identity_source(nodes, link);
+			if link.0 == Branch::ARGUMENTS_ID && matches!(nodes[0], Node::BranchArguments(_)) {
+				return Some(Operand::Argument(usize::from(link.1)));
+			}
+			if let &Node::I32(value) = &nodes[usize::try_from(link.0).unwrap()] {
+				return Some(Operand::Constant(value));
+			}
+			None
+		};
+		let comparison = Self {
+			lhs: operand(compare.lhs)?,
+			rhs: operand(compare.rhs)?,
+			operator: compare.operator,
+		};
+		drop(guard);
+		Some(comparison)
+	}
+
+	fn build(&self, nodes: &mut Vec<Node>, arguments: &[Link]) -> Link {
+		let mut place = |operand: Operand| match operand {
+			Operand::Argument(port) => arguments[port],
+			Operand::Constant(value) => Node::add_i32_into(nodes, value),
+		};
+		let lhs = place(self.lhs);
+		let rhs = place(self.rhs);
+		CompareOperation::add_into(nodes, lhs, rhs, Type::I32, self.operator)
+	}
+}
+
 
 fn reduce_match(
 	nodes: &mut Vec<Node>,
@@ -160,4 +256,57 @@ pub fn reduce_match_outputs(nodes: &mut Vec<Node>, optimizations: &Optimizations
 	}
 
 	any_match_moved
+}
+
+#[cfg(test)]
+mod tests {
+	use ir_graph::{
+		Link, Node,
+		operation::integer::{CompareOperation, CompareOperator, Type},
+		region::Match,
+	};
+
+	use super::reduce_match_outputs;
+	use crate::catalog::Optimizations;
+
+	/// `if (argument == 1) on_true else on_false`, one output port each.
+	fn select(on_false_constant: Option<i32>, on_true_constant: Option<i32>) -> Vec<Node> {
+		let mut nodes = Vec::new();
+		let argument = Node::add_i32_into(&mut nodes, 7_i32);
+		let one = Node::add_i32_into(&mut nodes, 1_i32);
+		let predicate = CompareOperation::add_into(&mut nodes, argument, one, Type::I32, CompareOperator::Equal);
+		let arm = |constant: Option<i32>| {
+			move |inner: &mut Vec<Node>, arguments: u32| {
+				let value = if let Some(constant) = constant {
+					Node::add_i32_into(inner, constant)
+				} else {
+					let two = Node::add_i32_into(inner, 2_i32);
+					CompareOperation::add_into(inner, Link(arguments, 0), two, Type::I32, CompareOperator::NotEqual)
+				};
+				alloc::vec![value]
+			}
+		};
+		let _ = Match::add_if_into(
+			&mut nodes,
+			alloc::vec![argument],
+			predicate,
+			arm(on_false_constant),
+			arm(on_true_constant),
+		);
+		nodes
+	}
+
+	#[test]
+	fn reduces_each_constant_side() {
+		for (on_false, on_true) in [(None, Some(0_i32)), (None, Some(1_i32)), (Some(0_i32), None), (Some(1_i32), None)] {
+			let mut nodes = select(on_false, on_true);
+			assert!(reduce_match_outputs(&mut nodes, &Optimizations::all()), "{on_false:?} {on_true:?}");
+		}
+	}
+
+	#[test]
+	fn keeps_non_boolean_constant() {
+		let mut nodes = select(None, Some(2_i32));
+		assert!(!reduce_match_outputs(&mut nodes, &Optimizations::all()));
+	}
 }
