@@ -260,6 +260,12 @@ define_intents!(
 		"Enable or disable forwarding through adjacent memory operations."
 	),
 	(
+		DeadStoreElimination,
+		Memory,
+		"dead-store-elimination",
+		"Enable or disable removal of stores overwritten before they are read."
+	),
+	(
 		MemoryTargetLowering,
 		Memory,
 		"memory-target-lowering",

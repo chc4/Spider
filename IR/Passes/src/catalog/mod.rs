@@ -96,10 +96,8 @@ macro_rules! define_optimizations {
 
 		/// Select the transformations available to an optimizer run.
 		#[derive(Debug, PartialEq, Eq)]
-		#[expect(
-			missing_copy_implementations,
-			reason = "the resolved policy is passed by shared reference to avoid implicit large copies"
-		)]
+		// Not `Copy`: the resolved policy is passed by shared reference to avoid implicit large
+		// copies. (`missing_copy_implementations` no longer fires once this passes 256 bytes.)
 		pub struct Optimizations {
 			$(#[doc = $help] pub $field: bool),+
 		}
@@ -388,6 +386,24 @@ define_optimizations!(
 		Two,
 		MemoryForwarding,
 		"Forward an i32 load from the adjacent store to the same offset."
+	),
+	(
+		[],
+		forward_loads_along_chain,
+		ForwardLoadsAlongChain,
+		"forward-loads-along-chain",
+		Two,
+		MemoryForwarding,
+		"Forward a load from the most recent store to the same bytes along its memory's fence chain."
+	),
+	(
+		[],
+		eliminate_dead_stores,
+		EliminateDeadStores,
+		"eliminate-dead-stores",
+		Two,
+		DeadStoreElimination,
+		"Remove a store whose bytes are stored again on its memory's fence chain before any read."
 	),
 	(
 		[Isle],

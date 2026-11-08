@@ -11,7 +11,7 @@ use ir_passes::{
 	catalog::{OptimizationStages, Optimizations},
 	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition},
 	normalize::{ConstantIsolator, DeadPortEliminator, TopologicalCompactor, identity},
-	simplify::{CommonNodeEliminator, control_folder, isle},
+	simplify::{CommonNodeEliminator, control_folder, isle, memory_chain},
 };
 
 /// Provide the resolved policy consumed by one optimizer run.
@@ -77,6 +77,10 @@ impl Optimizer {
 			&& isle::reduce_match_outputs(region.nodes_mut(), optimizations);
 		changed |= optimizations.eliminate_common_nodes
 			&& self.common_node_eliminator.run(region.nodes_mut());
+		changed |= optimizations.forward_loads_along_chain
+			&& memory_chain::forward_loads(region.nodes_mut());
+		changed |= optimizations.eliminate_dead_stores
+			&& memory_chain::eliminate_dead_stores(region.nodes_mut());
 		changed |=
 			optimization_stages.isle_rewrites && isle::run(region.nodes_mut(), optimizations);
 

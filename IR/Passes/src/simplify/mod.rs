@@ -6,3 +6,4 @@ mod common_node_eliminator;
 
 pub mod control_folder;
 pub mod isle;
+pub mod memory_chain;
