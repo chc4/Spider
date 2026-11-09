@@ -190,11 +190,12 @@ impl CodeBuilder {
 		self.add_basic_block(1)
 	}
 
-	pub fn add_call(&mut self, destinations: (u16, u16), sources: (u16, u16), function: u16) {
+	pub fn add_call(&mut self, destinations: (u16, u16), sources: (u16, u16), function: u16, resources: u64) {
 		let instruction = Instruction::Call(Call {
 			destinations,
 			sources,
 			function,
+			resources,
 		});
 
 		self.instructions.push(instruction);

@@ -239,6 +239,7 @@ impl LocalTracker {
 			destinations,
 			sources,
 			function,
+			..
 		} = instruction;
 
 		for destination in destinations.0..destinations.1 {

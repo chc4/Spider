@@ -44,6 +44,28 @@ impl DependencyMap {
 		target.extend(self.buffer.iter().map(|&(_, link)| link));
 	}
 
+	/// The resource ids, in order.
+	pub fn resources(&self) -> Vec<u16> {
+		self.buffer.iter().filter(|(r, _)| r.kind == ReferenceType::Resource).map(|(r, _)| r.id).collect()
+	}
+
+	/// The number of dependencies a closure carries (every kind but resources).
+	pub fn captured_count(&self) -> usize {
+		self.buffer.iter().filter(|(r, _)| r.kind != ReferenceType::Resource).count()
+	}
+
+	/// Sets the dependencies a closure carries, in order.
+	pub fn set_captured_from<I>(&mut self, values: I)
+	where
+		I: IntoIterator<Item = Link>,
+	{
+		self.buffer
+			.iter_mut()
+			.filter(|(r, _)| r.kind != ReferenceType::Resource)
+			.zip(values)
+			.for_each(|((_, link), value)| *link = value);
+	}
+
 	pub fn get_mutable_into(&self, target: &mut Vec<Link>) {
 		target.extend(
 			self.buffer

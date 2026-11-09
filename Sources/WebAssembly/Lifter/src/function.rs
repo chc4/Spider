@@ -85,7 +85,12 @@ impl FunctionLifter {
 		let stack_size = self
 			.local_tracker
 			.run(&mut self.locals, &self.graph, result_count);
-		let Some(total_argument_count) = argument_count.checked_add(2) else {
+		// the closure, the parameters, the resources, the state
+		let resource_count = u16::try_from(
+			self.dependencies.iter().filter(|r| r.kind == web_assembly_graph::instruction::ReferenceType::Resource).count(),
+		)
+		.unwrap();
+		let Some(total_argument_count) = argument_count.checked_add(resource_count + 2) else {
 			unreachable!()
 		};
 

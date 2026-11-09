@@ -83,6 +83,9 @@ pub struct Call {
 	pub sources: (u16, u16),
 	/// The function register.
 	pub function: u16,
+	/// The resources the callee acts on (bit i: resource i), each passed in as a state edge and
+	/// its next version taken back (see `ReferenceType::Resource`).
+	pub resources: u64,
 }
 
 /// A reference null check instruction.
@@ -624,6 +627,12 @@ pub enum ReferenceType {
 	Memory,
 	/// A data segment reference.
 	Data,
+	/// A resource: host state that only the imports declared to act on it touch (the module's
+	/// `spider.resources` custom section). Unlike the other kinds it is no module entity: a
+	/// function takes the resources it (transitively) acts on as arguments after its
+	/// parameters and returns their last versions before its state, so each resource is one
+	/// state edge threaded through calls, branches and loops.
+	Resource,
 }
 
 impl ReferenceType {
@@ -632,7 +641,7 @@ impl ReferenceType {
 	pub const fn is_mutable(self) -> bool {
 		matches!(
 			self,
-			Self::Global | Self::Table | Self::Elements | Self::Memory | Self::Data
+			Self::Global | Self::Table | Self::Elements | Self::Memory | Self::Data | Self::Resource
 		)
 	}
 }
@@ -675,6 +684,15 @@ impl Reference {
 		}
 	}
 
+	/// A resource reference.
+	#[must_use]
+	pub const fn resource(id: u16) -> Self {
+		Self {
+			kind: ReferenceType::Resource,
+			id,
+		}
+	}
+
 	const fn memory(id: u16) -> Self {
 		Self {
 			kind: ReferenceType::Memory,
@@ -706,7 +724,6 @@ impl Instruction {
 			| Self::F64Constant(_)
 			| Self::RefIsNull(_)
 			| Self::RefNull(_)
-			| Self::Call(_)
 			| Self::Unreachable
 			| Self::IntegerUnaryOperation(_)
 			| Self::IntegerBinaryOperation(_)
@@ -726,6 +743,13 @@ impl Instruction {
 
 			Self::RefFunction(RefFunction { function, .. }) => {
 				handler(Reference::function(function));
+			}
+			Self::Call(Call { resources, .. }) => {
+				for id in 0..64 {
+					if resources >> id & 1 != 0 {
+						handler(Reference::resource(id));
+					}
+				}
 			}
 			Self::GlobalGet(GlobalGet { source, .. }) => handler(Reference::global(source)),
 			Self::GlobalSet(GlobalSet { destination, .. }) => {

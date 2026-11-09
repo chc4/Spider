@@ -185,6 +185,7 @@ impl GraphBuilder {
 			destinations: (empty, empty),
 			sources: (empty, empty),
 			function,
+			resources: 0,
 		}));
 	}
 

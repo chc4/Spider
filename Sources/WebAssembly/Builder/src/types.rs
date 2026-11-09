@@ -4,6 +4,7 @@ use wasmparser::{BlockType, FuncType, RecGroup, SectionLimited, SubType};
 pub struct Types {
 	sub_types: Vec<SubType>,
 	functions: Vec<u32>,
+	resources: Vec<u64>,
 }
 
 impl Types {
@@ -13,6 +14,7 @@ impl Types {
 		Self {
 			sub_types: Vec::new(),
 			functions: Vec::new(),
+			resources: Vec::new(),
 		}
 	}
 
@@ -20,6 +22,18 @@ impl Types {
 	pub fn clear(&mut self) {
 		self.sub_types.clear();
 		self.functions.clear();
+		self.resources.clear();
+	}
+
+	/// Sets the resources each function acts on, by function index (bit i: resource i).
+	pub fn set_resources(&mut self, resources: Vec<u64>) {
+		self.resources = resources;
+	}
+
+	#[must_use]
+	/// Returns the resources a function acts on (none when undeclared).
+	pub fn get_resources(&self, function: u32) -> u64 {
+		usize::try_from(function).ok().and_then(|f| self.resources.get(f)).copied().unwrap_or(0)
 	}
 
 	/// Adds sub types from a recursion group section.

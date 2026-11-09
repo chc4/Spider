@@ -89,18 +89,22 @@ impl SlotFile {
 
 		self.create_fence(nodes);
 
+		// the resources' last versions, then the state
+		for id in self.dependencies.resources() {
+			results.push(self.dependencies.get(ReferenceType::Resource, id));
+		}
 		results.push(self.trap);
 
 		results
 	}
 
 	fn seed_dependencies_from_closure(&mut self, nodes: &mut Vec<Node>, closure: Link) {
-		let Ok(count) = u32::try_from(self.dependencies.count()) else {
+		let Ok(count) = u32::try_from(self.dependencies.captured_count()) else {
 			unreachable!()
 		};
 		let extracts = (1..=count).map(|port| operation::Extract::add_into(nodes, closure, port));
 
-		self.dependencies.set_all_from(extracts);
+		self.dependencies.set_captured_from(extracts);
 	}
 
 	fn seed_declared_locals(&mut self, nodes: &mut Vec<Node>, kinds: &[LocalKind]) {
@@ -141,7 +145,13 @@ impl SlotFile {
 
 		self.locals.extend(iter::repeat_n(null, padding));
 
-		self.trap = Link(arguments, to_port(argument_count + 1));
+		// the resources ride the argument ports after the parameters, the state after them
+		let resources = self.dependencies.resources();
+		for (k, &id) in resources.iter().enumerate() {
+			self.dependencies.set(ReferenceType::Resource, id, Link(arguments, to_port(argument_count + 1 + k)));
+		}
+
+		self.trap = Link(arguments, to_port(argument_count + 1 + resources.len()));
 	}
 
 	pub fn capture_bindings(&self, live: &[u16]) -> Vec<Link> {
@@ -257,38 +267,45 @@ impl SlotFile {
 		arguments
 	}
 
-	fn handle_post_call(&mut self, nodes: &mut Vec<Node>, call: u32, from: u16, to: u16) {
-		let destinations = self.locals[usize::from(from)..usize::from(to)].iter_mut();
-
-		for (port, destination) in (0..).zip(destinations) {
-			*destination = Link(call, port);
-		}
-
-		self.trap = Link(call, to - from);
-
-		self.create_fence(nodes);
-	}
-
 	fn handle_call(&mut self, nodes: &mut Vec<Node>, instruction: Call) {
 		let Call {
 			destinations,
 			sources,
 			function: callee,
+			resources,
 		} = instruction;
 
 		let closure = self.locals[usize::from(callee)];
 		let function = operation::Extract::add_into(nodes, closure, 0);
 
-		let arguments = self.handle_pre_call(nodes, closure, sources.0, sources.1);
+		let mut arguments = self.handle_pre_call(nodes, closure, sources.0, sources.1);
 
+		// the callee's resources: each one's current version goes in before the state, and its
+		// next version comes back after the results
+		let ids: Vec<u16> = (0..64).filter(|id| resources >> id & 1 != 0).collect();
+		let state = arguments.pop().unwrap();
+		for &id in &ids {
+			arguments.push(self.dependencies.get(ReferenceType::Resource, id));
+		}
+		arguments.push(state);
+
+		let results = destinations.1 - destinations.0;
 		let call = operation::Apply::add_into(
 			nodes,
 			function,
 			arguments,
-			destinations.1 - destinations.0 + 1,
+			results + to_port(ids.len()) + 1,
 		);
 
-		self.handle_post_call(nodes, call, destinations.0, destinations.1);
+		for (k, &id) in ids.iter().enumerate() {
+			self.dependencies.set(ReferenceType::Resource, id, Link(call, results + to_port(k)));
+		}
+		let destinations_slots = self.locals[usize::from(destinations.0)..usize::from(destinations.1)].iter_mut();
+		for (port, destination) in (0..).zip(destinations_slots) {
+			*destination = Link(call, port);
+		}
+		self.trap = Link(call, results + to_port(ids.len()));
+		self.create_fence(nodes);
 	}
 
 	fn handle_integer_unary_operation(

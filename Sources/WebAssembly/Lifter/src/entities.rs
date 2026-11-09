@@ -62,12 +62,15 @@ impl Entities {
 			ReferenceType::Elements => self.elements[id],
 			ReferenceType::Memory => self.memories[id],
 			ReferenceType::Data => self.datas[id],
+			// a function's argument, never captured
+			ReferenceType::Resource => unreachable!(),
 		}
 	}
 
 	pub fn get_dependencies(&self, references: &[Reference]) -> Vec<Link> {
 		references
 			.iter()
+			.filter(|dependency| dependency.kind != ReferenceType::Resource)
 			.map(|&dependency| self.get_dependency(dependency))
 			.collect()
 	}

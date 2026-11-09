@@ -212,6 +212,23 @@ impl DataPlan {
 pub struct Module<'data> {
 	pub code: Vec<FunctionBody<'data>>,
 	pub environment: EnvironmentPlan,
+	/// The `spider.resources` custom section: (function index, resource mask) of each import that
+	/// acts on resources.
+	resources: Vec<(u32, u64)>,
+}
+
+/// Reads an unsigned LEB128 number at `at`.
+fn read_uleb(data: &[u8], at: &mut usize) -> u64 {
+	let (mut value, mut shift) = (0_u64, 0);
+	loop {
+		let byte = data[*at];
+		*at += 1;
+		value |= u64::from(byte & 0x7f) << shift;
+		if byte & 0x80 == 0 {
+			return value;
+		}
+		shift += 7;
+	}
 }
 
 impl<'data> Module<'data> {
@@ -219,6 +236,7 @@ impl<'data> Module<'data> {
 		Self {
 			code: Vec::new(),
 			environment: EnvironmentPlan::new(),
+			resources: Vec::new(),
 		}
 	}
 
@@ -228,6 +246,17 @@ impl<'data> Module<'data> {
 	)]
 	fn handle_payload(&mut self, payload: Payload<'data>, types: &mut Types) {
 		match payload {
+			// `spider.resources`: a count, then (function index, resource mask) pairs, all LEB128
+			Payload::CustomSection(section) if section.name() == "spider.resources" => {
+				let data = section.data();
+				let mut at = 0;
+				let count = read_uleb(data, &mut at);
+				for _ in 0..count {
+					let function = u32::try_from(read_uleb(data, &mut at)).unwrap();
+					let mask = read_uleb(data, &mut at);
+					self.resources.push((function, mask));
+				}
+			}
 			Payload::Version { .. }
 			| Payload::DataCountSection { .. }
 			| Payload::CustomSection(_)
@@ -278,6 +307,39 @@ impl<'data> Module<'data> {
 			module.handle_payload(payload, types);
 		}
 
+		module.resolve_resources(types);
+
 		module
+	}
+
+	/// The resources of every function: an import's as declared, a defined function's the union
+	/// of those of the functions it calls (to a fixpoint, so recursion is covered).
+	fn resolve_resources(&self, types: &mut Types) {
+		if self.resources.is_empty() {
+			return;
+		}
+		let imports = self.environment.imports.iter().filter(|i| matches!(i.kind, ImportKind::Function)).count();
+		let mut masks = vec![0_u64; imports + self.code.len()];
+		for &(function, mask) in &self.resources {
+			masks[usize::try_from(function).unwrap()] |= mask;
+		}
+		let callees: Vec<Vec<usize>> = self.code.iter().map(|body| {
+			body.get_operators_reader().unwrap().into_iter().filter_map(|op| match op.unwrap() {
+				wasmparser::Operator::Call { function_index } => Some(usize::try_from(function_index).unwrap()),
+				_ => None,
+			}).collect()
+		}).collect();
+		let mut changed = true;
+		while changed {
+			changed = false;
+			for (k, calls) in callees.iter().enumerate() {
+				let mask = calls.iter().fold(masks[imports + k], |m, &c| m | masks[c]);
+				if mask != masks[imports + k] {
+					masks[imports + k] = mask;
+					changed = true;
+				}
+			}
+		}
+		types.set_resources(masks);
 	}
 }
