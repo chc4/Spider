@@ -1,6 +1,6 @@
 //! Value classes: a union-find whose classes carry disjoint interval footprints.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use crate::value::{self, Value};
 
@@ -28,6 +28,9 @@ pub struct Classes {
 	parents: Vec<u32>,
 	payloads: Vec<Payload>,
 	runs: Vec<Run>,
+	// the roots of the classes pinned to each register (beyond the parameters), so a
+	// pin's other occupants are found without scanning every class
+	by_pin: BTreeMap<u32, Vec<u32>>,
 }
 
 impl Classes {
@@ -38,24 +41,30 @@ impl Classes {
 			parents: Vec::new(),
 			payloads: Vec::new(),
 			runs: Vec::new(),
+			by_pin: BTreeMap::new(),
 		}
 	}
 
 	/// Rebuilds the table with one singleton class per value, pinning the first
 	/// `parameter_count` classes to their own indices.
-	pub fn reset(&mut self, values: &[Value], parameter_count: u16) {
+	pub fn reset(&mut self, values: &[Value], footprints: &[Vec<(u32, u32)>], parameter_count: u16) {
 		self.parents.clear();
 		self.parents.extend(0..u32::try_from(values.len()).unwrap());
 
 		self.payloads.clear();
 		self.runs.clear();
+		self.by_pin.clear();
 
 		for (id, value) in values.iter().enumerate() {
 			let pin = if id < usize::from(parameter_count) {
 				u32::try_from(id).unwrap()
 			} else {
-				value::NONE
+				value.pin
 			};
+
+			if pin != value::NONE {
+				self.by_pin.entry(pin).or_default().push(u32::try_from(id).unwrap());
+			}
 
 			self.payloads.push(Payload {
 				head: u32::try_from(id).unwrap(),
@@ -63,11 +72,27 @@ impl Classes {
 				pin,
 				kind: value.kind,
 			});
+			// the value's first run sits at its own index; any further runs follow the
+			// table and chain from it
+			let first = footprints[id].first().copied().unwrap_or((value.start, value.end));
+
 			self.runs.push(Run {
-				start: value.start,
-				end: value.end,
+				start: first.0,
+				end: first.1,
 				next: NIL,
 			});
+		}
+
+		for (id, footprint) in footprints.iter().enumerate() {
+			let mut tail = u32::try_from(id).unwrap();
+
+			for &(start, end) in footprint.iter().skip(1) {
+				let run = u32::try_from(self.runs.len()).unwrap();
+
+				self.runs.push(Run { start, end, next: NIL });
+				self.runs[usize::try_from(tail).unwrap()].next = run;
+				tail = run;
+			}
 		}
 	}
 
@@ -119,6 +144,22 @@ impl Classes {
 		self.payloads[usize::try_from(root).unwrap()].reach
 	}
 
+	/// Returns whether a class made of `left` and `right` could hold `pin` (when it is
+	/// a pin): no other class pinned to that register shares a time point with
+	/// either, since one register holds one value at a time.
+	pub fn pin_is_free(&self, pin: u32, left: u32, right: u32) -> bool {
+		if pin == value::NONE {
+			return true;
+		}
+
+		let Some(roots) = self.by_pin.get(&pin) else { return true };
+
+		roots
+			.iter()
+			.filter(|&&root| root != left && root != right)
+			.all(|&root| self.is_disjoint(root, left) && self.is_disjoint(root, right))
+	}
+
 	/// Returns whether the two classes' footprints share no time point.
 	#[must_use]
 	pub fn is_disjoint(&self, left: u32, right: u32) -> bool {
@@ -157,13 +198,27 @@ impl Classes {
 		payload.reach = payload.reach.max(absorbed.reach);
 		payload.kind |= absorbed.kind;
 
-		if payload.pin == value::NONE {
+		let gained = payload.pin == value::NONE && absorbed.pin != value::NONE;
+
+		if gained {
 			payload.pin = absorbed.pin;
 		}
+
 
 		let head = payload.head;
 
 		self.payloads[usize::try_from(into).unwrap()].head = self.splice(head, absorbed.head);
+
+		// `from` is no root any more; `into` holds the pin now if it gained it
+		if absorbed.pin != value::NONE {
+			if let Some(roots) = self.by_pin.get_mut(&absorbed.pin) {
+				roots.retain(|&root| root != from);
+
+				if gained {
+					roots.push(into);
+				}
+			}
+		}
 	}
 
 	// Merge two start-sorted disjoint chains into one, folding runs that touch or

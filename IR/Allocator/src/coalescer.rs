@@ -38,8 +38,27 @@ impl Coalescer {
 	}
 
 	/// Folds every coalescable copy edge into the class table.
-	pub fn run(&mut self, policy: &dyn Policy, classes: &mut Classes, copies: &[(u32, u32)]) {
+	pub fn run(
+		&mut self,
+		policy: &dyn Policy,
+		classes: &mut Classes,
+		copies: &[(u32, u32)],
+		phis: &[(u32, u32, Vec<u32>)],
+		literals: &[(u32, i64)],
+	) {
 		self.unify(classes, copies);
+
+		// phis with the same incoming value on every edge are one value (a memory class's
+		// carried contents and the loop value its store carries, say); each fold can let
+		// more copies unify
+		while Self::unify_phis(classes, copies, phis, literals) {
+			while self.unify_pass(classes) {}
+		}
+
+		// one value in one register is one class, however its copies overlap (value-based
+		// interference): a memory class's contents that every path leaves unchanged, say
+		Self::unify_pinned_values(classes, copies, phis, literals);
+
 		self.weigh(classes, copies);
 		self.merge(policy, classes);
 	}
@@ -83,7 +102,228 @@ impl Coalescer {
 			}
 
 			if only != UNSET && only != CONFLICTED {
-				classes.union(only, copy);
+				// a copy shares its source's register even where they overlap, but a
+				// class has one register: two different pins never join, and a pinned
+				// register holds this class only where no other class pinned there is
+				let (left_pin, right_pin) = (classes.pin(only), classes.pin(copy));
+				let pin = if left_pin == value::NONE { right_pin } else { left_pin };
+				let pins_agree = left_pin == value::NONE || right_pin == value::NONE || left_pin == right_pin;
+
+				if pins_agree && classes.pin_is_free(pin, only, copy) {
+					classes.union(only, copy);
+					changed = true;
+				}
+			}
+		}
+
+		changed
+	}
+
+	// Value numbers over copies and phis, independent of how values are coalesced: a
+	// value fed by one copy is its source's number, a constant its literal's. Phis are
+	// numbered optimistically (Alpern, Wegman, Zadeck): every phi of one merge point starts
+	// in one class, which splits by the numbers of their incoming values until stable. A
+	// split never rejoins, so this ends at the coarsest congruence, and it finds cyclic
+	// equalities (a loop value and the memory class its store carries) that numbering
+	// from distinct values cannot.
+	pub(crate) fn value_numbers(
+		count: usize,
+		copies: &[(u32, u32)],
+		phis: &[(u32, u32, Vec<u32>)],
+		literals: &[(u32, i64)],
+	) -> Vec<u32> {
+		let mut number: Vec<u32> = (0..u32::try_from(count).unwrap()).collect();
+
+		// one number per literal, whichever node or store wrote it
+		let mut by_literal: Vec<(i64, u32)> = literals.iter().map(|&(value, literal)| (literal, value)).collect();
+
+		by_literal.sort_unstable();
+
+		for group in by_literal.chunk_by(|left, right| left.0 == right.0) {
+			let first = group[0].1;
+
+			for &(_, value) in group {
+				number[usize::try_from(value).unwrap()] = first;
+			}
+		}
+
+		let mut is_phi = alloc::vec![false; count];
+
+		for (phi, _, _) in phis {
+			is_phi[usize::try_from(*phi).unwrap()] = true;
+		}
+
+		// copies with a single source (a phi's sources are its edges)
+		let mut sources: Vec<(u32, u32)> = copies.iter().map(|&(from, to)| (to, from)).collect();
+
+		sources.sort_unstable();
+		sources.dedup();
+
+		let single: Vec<(u32, u32)> = sources
+			.chunk_by(|left, right| left.0 == right.0)
+			.filter(|group| group.len() == 1 && !is_phi[usize::try_from(group[0].0).unwrap()])
+			.map(|group| group[0])
+			.collect();
+
+		// the optimistic start: one class per merge point and arity
+		let mut keyed: Vec<((u32, usize), u32)> = phis.iter().map(|(phi, point, incoming)| ((*point, incoming.len()), *phi)).collect();
+
+		keyed.sort_unstable();
+
+		for group in keyed.chunk_by(|left, right| left.0 == right.0) {
+			let first = group[0].1;
+
+			for &(_, phi) in group {
+				number[usize::try_from(phi).unwrap()] = first;
+			}
+		}
+
+		loop {
+			// copies take their source's number (through chains, to a fixpoint)
+			loop {
+				let mut moved = false;
+
+				for &(to, from) in &single {
+					let n = number[usize::try_from(from).unwrap()];
+
+					if number[usize::try_from(to).unwrap()] != n {
+						number[usize::try_from(to).unwrap()] = n;
+						moved = true;
+					}
+				}
+
+				if !moved {
+					break;
+				}
+			}
+
+			// split each class of phis by their incoming numbers
+			let mut keyed: Vec<((u32, u32, Vec<u32>), u32)> = phis
+				.iter()
+				.map(|(phi, point, incoming)| {
+					let key = incoming.iter().map(|&value| number[usize::try_from(value).unwrap()]).collect();
+
+					((number[usize::try_from(*phi).unwrap()], *point, key), *phi)
+				})
+				.collect();
+
+			keyed.sort_unstable();
+
+			let mut changed = false;
+
+			for group in keyed.chunk_by(|left, right| left.0 == right.0) {
+				let first = group.iter().map(|&(_, phi)| phi).min().unwrap();
+
+				for &(_, phi) in group {
+					if number[usize::try_from(phi).unwrap()] != first {
+						number[usize::try_from(phi).unwrap()] = first;
+						changed = true;
+					}
+				}
+			}
+
+			if !changed {
+				return number;
+			}
+		}
+	}
+
+	fn unify_pinned_values(
+		classes: &mut Classes,
+		copies: &[(u32, u32)],
+		phis: &[(u32, u32, Vec<u32>)],
+		literals: &[(u32, i64)],
+	) {
+		let number = Self::value_numbers(classes.len(), copies, phis, literals);
+		let mut keyed: Vec<(u32, u32, u32)> = (0..u32::try_from(classes.len()).unwrap())
+			.filter_map(|value| {
+				let root = classes.find(value);
+				let pin = classes.pin(root);
+
+				(pin != value::NONE).then(|| (pin, number[usize::try_from(value).unwrap()], value))
+			})
+			.collect();
+
+		keyed.sort_unstable();
+
+		for group in keyed.chunk_by(|left, right| (left.0, left.1) == (right.0, right.1)) {
+			let first = classes.find(group[0].2);
+
+			for &(_, _, value) in &group[1..] {
+				let other = classes.find(value);
+
+				if other != first {
+					classes.union(first, other);
+				}
+			}
+		}
+
+		// an unpinned value with a pinned class's number is that value too: it joins the
+		// class where the register holds nothing else meanwhile (a constant seeding a loop
+		// value the var already holds, say)
+		let mut pinned: Vec<(u32, u32)> = keyed.iter().map(|&(_, n, value)| (n, classes.find(value))).collect();
+
+		pinned.sort_unstable();
+		pinned.dedup();
+
+		for value in 0..u32::try_from(classes.len()).unwrap() {
+			let root = classes.find(value);
+
+			if classes.pin(root) != value::NONE {
+				continue;
+			}
+
+			let n = number[usize::try_from(value).unwrap()];
+			let start = pinned.partition_point(|&(m, _)| m < n);
+
+			for &(_, target) in pinned[start..].iter().take_while(|&&(m, _)| m == n) {
+				let target = classes.find(target);
+				let root = classes.find(value);
+
+				if classes.pin(root) == value::NONE && classes.pin_is_free(classes.pin(target), target, root) {
+					classes.union(target, root);
+					break;
+				}
+			}
+		}
+	}
+
+	// Phis with one value number are one value (a memory class's carried contents and the
+	// loop value its store carries, say): join their classes where the pins allow.
+	fn unify_phis(
+		classes: &mut Classes,
+		copies: &[(u32, u32)],
+		phis: &[(u32, u32, Vec<u32>)],
+		literals: &[(u32, i64)],
+	) -> bool {
+		let number = Self::value_numbers(classes.len(), copies, phis, literals);
+		let mut keyed: Vec<(u32, u32)> = phis.iter().map(|(phi, _, _)| (number[usize::try_from(*phi).unwrap()], *phi)).collect();
+
+		keyed.sort_unstable();
+
+		let mut changed = false;
+
+		for pair in keyed.windows(2) {
+			let ((left_number, left), (right_number, right)) = (pair[0], pair[1]);
+
+			if left_number != right_number {
+				continue;
+			}
+
+			let (left, right) = (classes.find(left), classes.find(right));
+
+			if left == right {
+				continue;
+			}
+
+			let (left_pin, right_pin) = (classes.pin(left), classes.pin(right));
+			let pins_agree = left_pin == value::NONE || right_pin == value::NONE || left_pin == right_pin;
+			let pin = if left_pin == value::NONE { right_pin } else { left_pin };
+
+			if pins_agree && classes.pin_is_free(pin, left, right) {
+				let (into, from) = if right_pin == value::NONE { (left, right) } else { (right, left) };
+
+				classes.union(into, from);
 				changed = true;
 			}
 		}
@@ -147,7 +387,7 @@ impl Coalescer {
 			let kind = classes.kind(left) | classes.kind(right);
 			let is_placeable = pin == value::NONE || accepts(policy.registers(), pin, kind);
 
-			if is_placeable && classes.is_disjoint(left, right) {
+			if is_placeable && classes.is_disjoint(left, right) && classes.pin_is_free(pin, left, right) {
 				classes.union(into, from);
 			}
 		}

@@ -12,6 +12,10 @@ pub struct Value {
 	pub end: u32,
 	/// The kind mask the value requires.
 	pub kind: u8,
+	/// The register the value must occupy, or [`NONE`]: a memory class's contents
+	/// live in that class's register, and a clobbered register is pinned at the
+	/// clobbering point.
+	pub pin: u32,
 }
 
 impl Value {
@@ -22,6 +26,18 @@ impl Value {
 			start: time,
 			end: time,
 			kind,
+			pin: NONE,
+		}
+	}
+
+	/// Creates a value pinned to a register, starting and ending at the given time.
+	#[must_use]
+	pub const fn pinned(time: u32, kind: u8, pin: u32) -> Self {
+		Self {
+			start: time,
+			end: time,
+			kind,
+			pin,
 		}
 	}
 }

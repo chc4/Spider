@@ -4,7 +4,11 @@
 
 use alloc::vec::Vec;
 
-use crate::{classes::Classes, policy::Policy, value::Value};
+use crate::{
+	classes::Classes,
+	policy::Policy,
+	value,
+};
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -32,6 +36,7 @@ pub struct Sweeper {
 	active: Vec<Active>,
 	assignments: Vec<u32>,
 	spill_cursor: u32,
+	reserved: Vec<(u32, u32)>,
 }
 
 impl Sweeper {
@@ -44,6 +49,7 @@ impl Sweeper {
 			active: Vec::new(),
 			assignments: Vec::new(),
 			spill_cursor: 0,
+			reserved: Vec::new(),
 		}
 	}
 
@@ -87,8 +93,18 @@ impl Sweeper {
 		}
 	}
 
-	fn take(&mut self, kind: u8) -> (u32, u8) {
-		if let Some(position) = self.free.iter().position(|slot| slot.accepts(kind)) {
+	// A free register is usable only if no class pinned to it (a clobber of that
+	// register) falls inside this class's footprint.
+	fn take(&mut self, kind: u8, root: u32, classes: &Classes) -> (u32, u8) {
+		let reserved = &self.reserved;
+		let usable = |slot: &Slot| {
+			slot.accepts(kind)
+				&& reserved
+					.iter()
+					.all(|&(register, pinned)| register != slot.id || classes.is_disjoint(pinned, root))
+		};
+
+		if let Some(position) = self.free.iter().position(usable) {
 			let slot = self.free.remove(position);
 
 			return (slot.id, slot.mask);
@@ -131,11 +147,29 @@ impl Sweeper {
 		}
 	}
 
+	// Pinned classes (beyond the parameters) keep their pin: a memory class's
+	// register, or a physical register at the point a node clobbers it, which no
+	// other class may span.
+	fn assign_pins(&mut self, parameter_count: u16, classes: &Classes) {
+		self.reserved.clear();
+
+		for value in u32::from(parameter_count)..u32::try_from(classes.len()).unwrap() {
+			let pin = classes.pin(value);
+
+			if classes.root_of(value) != value || pin == value::NONE {
+				continue;
+			}
+
+			self.assignments[usize::try_from(value).unwrap()] = pin;
+			self.reserved.push((pin, value));
+		}
+	}
+
 	fn collect_order(&mut self, parameter_count: u16, classes: &Classes) {
 		self.order.clear();
 		self.order.extend(
 			(u32::from(parameter_count)..u32::try_from(classes.len()).unwrap())
-				.filter(|&value| classes.root_of(value) == value),
+				.filter(|&value| classes.root_of(value) == value && classes.pin(value) == value::NONE),
 		);
 		self.order
 			.sort_unstable_by_key(|&root| (classes.start(root), root));
@@ -147,7 +181,7 @@ impl Sweeper {
 
 			self.expire(classes.start(root));
 
-			let (register, mask) = self.take(classes.kind(root));
+			let (register, mask) = self.take(classes.kind(root), root, classes);
 
 			self.assignments[usize::try_from(root).unwrap()] = register;
 			self.active.push(Active {
@@ -171,15 +205,30 @@ impl Sweeper {
 	// hold the same value; a coalescing bug that broke this would surface only
 	// as a distant miscompile, so it is checked here.
 	#[cfg(debug_assertions)]
-	fn is_valid(&self, values: &[Value], classes: &Classes) -> bool {
-		values.iter().enumerate().all(|(left, interval)| {
-			values.iter().enumerate().take(left).all(|(right, other)| {
-				let interferes = interval.start <= other.end && other.start <= interval.end;
-
-				classes.root_of(u32::try_from(left).unwrap())
+	fn is_valid(&self, footprints: &[Vec<(u32, u32)>], classes: &Classes) -> bool {
+		footprints.iter().enumerate().all(|(left, runs)| {
+			footprints.iter().enumerate().take(left).all(|(right, others)| {
+				let interferes = runs.iter().any(|a| others.iter().any(|b| a.0 <= b.1 && b.0 <= a.1));
+				let (interval, other) = ((runs[0].0, runs[runs.len() - 1].1, ()), (others[0].0, others[others.len() - 1].1, ()));
+				let ok = classes.root_of(u32::try_from(left).unwrap())
 					== classes.root_of(u32::try_from(right).unwrap())
 					|| self.assignments[left] != self.assignments[right]
-					|| !interferes
+					|| !interferes;
+
+				if !ok {
+					panic!(
+						"values {left} [{}, {}] and {right} [{}, {}] share register {:#x} (classes {} and {})",
+						interval.0,
+						interval.1,
+						other.0,
+						other.1,
+						self.assignments[left],
+						classes.root_of(u32::try_from(left).unwrap()),
+						classes.root_of(u32::try_from(right).unwrap()),
+					);
+				}
+
+				ok
 			})
 		})
 	}
@@ -189,7 +238,7 @@ impl Sweeper {
 		clippy::unused_self,
 		reason = "the debug validator reads the assignments through self"
 	)]
-	const fn is_valid(&self, _values: &[Value], _classes: &Classes) -> bool {
+	const fn is_valid(&self, _footprints: &[Vec<(u32, u32)>], _classes: &Classes) -> bool {
 		true
 	}
 
@@ -199,7 +248,7 @@ impl Sweeper {
 		&mut self,
 		policy: &dyn Policy,
 		parameter_count: u16,
-		values: &[Value],
+		footprints: &[Vec<(u32, u32)>],
 		classes: &mut Classes,
 	) -> &[u32] {
 		classes.flatten();
@@ -209,12 +258,13 @@ impl Sweeper {
 		self.assignments.resize(classes.len(), 0);
 
 		self.activate_parameters(policy, parameter_count, classes);
+		self.assign_pins(parameter_count, classes);
 		self.collect_order(parameter_count, classes);
 		self.scan(classes);
 		self.spread(classes);
 
 		debug_assert!(
-			self.is_valid(values, classes),
+			self.is_valid(footprints, classes),
 			"coalescing left two interfering values sharing a register"
 		);
 

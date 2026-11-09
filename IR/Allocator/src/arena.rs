@@ -1,6 +1,6 @@
 //! The port arena: one entry per output port, laid out region by region.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 
 use ir_graph::{Link, Node};
 
@@ -17,6 +17,23 @@ pub struct Arena {
 	region_starts: Vec<u32>,
 	node_offsets: Vec<u32>,
 	entries: Vec<u32>,
+	satisfied: BTreeSet<(Handoff, u32, u16)>,
+}
+
+/// A copy a client emits where a region hands values on: an arm's result into its match's
+/// output, a loop's seed into its carry before the first iteration, the next value into the
+/// carry at the end of the body. Each is keyed by the region it leaves or enters (the arm, the
+/// loop body) and the port (the output column, the carry).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Handoff {
+	/// A match's argument into the arm (region: the arm, port: the argument).
+	MatchArgument,
+	/// An arm's result into its match's output (region: the arm, port: the column).
+	BranchResult,
+	/// A loop's seed into its carry (region: the body, port: the carry).
+	LoopSeed,
+	/// The next value into its carry at the end of the body (region: the body, port: the carry).
+	LoopNext,
 }
 
 impl Arena {
@@ -27,13 +44,31 @@ impl Arena {
 			region_starts: Vec::new(),
 			node_offsets: Vec::new(),
 			entries: Vec::new(),
+			satisfied: BTreeSet::new(),
 		}
+	}
+
+	/// Returns whether the handoff needs no copy: its destination's register already holds
+	/// the value there (a memory class whose contents at that point are the same value, by
+	/// value numbering), so emitting the copy would change nothing.
+	#[must_use]
+	pub fn satisfied(&self, kind: Handoff, region: u32, port: u16) -> bool {
+		self.satisfied.contains(&(kind, region, port))
+	}
+
+	pub(crate) fn mark_satisfied(&mut self, kind: Handoff, region: u32, port: u16) {
+		self.satisfied.insert((kind, region, port));
+	}
+
+	pub(crate) fn region_count(&self) -> u32 {
+		u32::try_from(self.region_starts.len()).unwrap()
 	}
 
 	pub(crate) fn clear(&mut self) {
 		self.region_starts.clear();
 		self.node_offsets.clear();
 		self.entries.clear();
+		self.satisfied.clear();
 	}
 
 	pub(crate) fn begin_region(&mut self, nodes: &[Node]) -> usize {
@@ -121,6 +156,11 @@ impl Arena {
 		);
 
 		entry
+	}
+
+	/// The raw entry of a bound port: a value id or [`DEFERRED`].
+	pub(crate) fn peek(&self, nodes_start: usize, link: Link) -> u32 {
+		self.entries[self.offset(nodes_start, link)]
 	}
 
 	pub(crate) fn is_bound(&self, nodes_start: usize, link: Link) -> bool {
