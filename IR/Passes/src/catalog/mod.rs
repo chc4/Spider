@@ -217,6 +217,15 @@ define_optimizations!(
 		"Inline a loop region that exits on its first continuation check."
 	),
 	(
+		[ControlFolder],
+		fold_negated_match,
+		NegatedMatchFolding,
+		"fold-negated-match",
+		One,
+		ControlFolding,
+		"Branch on a Boolean instead of on its complement, swapping the two branches."
+	),
+	(
 		[Isle],
 		complement_boolean_not,
 		ComplementBooleanNot,

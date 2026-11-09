@@ -113,11 +113,7 @@ impl Context for RegionContext<'_> {
 	fn get_exact_boolean(&mut self, arg0: Link) -> Option<Link> {
 		let boolean = self.trace(arg0);
 
-		matches!(
-			self.at(boolean),
-			Node::IntegerCompareOperation(_) | Node::NumberCompareOperation(_) | Node::RefIsNull(_)
-		)
-		.then_some(boolean)
+		crate::simplify::is_exact_boolean(self.nodes, boolean).then_some(boolean)
 	}
 
 	fn get_boolean_not(&mut self, arg0: Link) -> Option<Link> {

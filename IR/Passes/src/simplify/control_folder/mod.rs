@@ -6,6 +6,7 @@ use crate::catalog::Optimizations;
 
 mod inline;
 mod matcher;
+mod negated;
 mod repeat;
 
 /// Folds constant-condition control flow in the region, reporting whether anything changed.
@@ -16,7 +17,8 @@ pub fn run(nodes: &mut Vec<Node>, optimizations: &Optimizations) -> bool {
 
 	for identifier in 0..original_node_count {
 		folded |= (optimizations.fold_constant_match && matcher::fold(nodes, identifier))
-			|| (optimizations.fold_exiting_repeat && repeat::fold(nodes, identifier));
+			|| (optimizations.fold_exiting_repeat && repeat::fold(nodes, identifier))
+			|| (optimizations.fold_negated_match && negated::fold(nodes, identifier));
 	}
 
 	folded
