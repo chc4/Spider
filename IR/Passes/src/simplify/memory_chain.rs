@@ -573,33 +573,149 @@ pub fn eliminate_dead_stores(nodes: &mut [Node]) -> bool {
 	!dead.is_empty()
 }
 
-/// The single fence that consumes `memory` (forwarding it on some port), and that port.
-fn next_fence(nodes: &[Node], users: &[Vec<(u32, Link)>], memory: Link) -> Option<(u32, usize)> {
+/// The single fence that consumes `memory` (forwarding it on some port), that port, and the
+/// link it gets the memory value as. The value may reach it through identities (the lifter's
+/// state joins around a call pass every lane through one) and through branches that only carry
+/// it, which are followed; any other consumer lets it escape.
+fn next_fence(nodes: &[Node], users: &[Vec<(u32, Link)>], memory: Link) -> Option<(u32, usize, Link)> {
 	let mut found = None;
-	for &(user, link) in &users[index(memory.0)] {
-		if identity_source(nodes, link) != memory {
-			continue;
-		}
-		let consumer = &nodes[index(user)];
-		// the next access's buffer read
-		if matches!(consumer, Node::Extract(_)) {
-			continue;
-		}
-		// anything but a fence lets the memory value escape: region results, calls, aggregates
-		let Node::Fence(fence) = consumer else {
-			return None;
-		};
-		let port = (0..fence.sources.len()).find(|&slot| identity_source(nodes, fence.sources[slot]) == memory)?;
-		if found.replace((user, port)).is_some_and(|previous| previous != (user, port)) {
-			return None;
+	consumers(nodes, users, memory, &mut found, 0).then_some(())?;
+	found
+}
+
+/// The output ports at which every branch of `matcher` returns its argument `slot` unchanged,
+/// when that is all any branch does with it; None otherwise. Inside a branch it may pass through
+/// identities and through nested matches that only carry it in turn. The same ports in every
+/// branch: an output that is the argument in one branch only is something else.
+fn carried_through(matcher: &Match, slot: u16) -> Option<Vec<u16>> {
+	let mut ports: Option<Vec<u16>> = None;
+	for branch in &matcher.branches {
+		let branch = branch.lock();
+		let mine = carried_in(&branch.nodes, Link(Branch::ARGUMENTS_ID, slot))?;
+		match &ports {
+			None => ports = Some(mine),
+			Some(previous) if *previous == mine => {}
+			Some(_) => return None,
 		}
 	}
-	found
+	ports
+}
+
+/// The result ports of a branch's `nodes` that return `argument` unchanged, when every use of it
+/// (and of whatever only passes it on) just carries it there; None otherwise.
+fn carried_in(nodes: &[Node], argument: Link) -> Option<Vec<u16>> {
+	// the links that are the argument: it, identity outputs and carrying match outputs of it
+	let mut carry = alloc::vec![argument];
+	let mut ports = Vec::new();
+	for (id, node) in nodes.iter().enumerate() {
+		let id = u32::try_from(id).unwrap();
+		let mut uses_it = false;
+		node.for_each_outer(|link| uses_it |= carry.contains(&link));
+		if !uses_it {
+			continue;
+		}
+		match node {
+			Node::Identity(identity) => {
+				for slot in 0..identity.sources.len() {
+					if carry.contains(&identity.sources[slot]) {
+						carry.push(Link(id, u16::try_from(slot).unwrap()));
+					}
+				}
+			}
+			Node::Match(inner) => {
+				let inner = inner.lock();
+				if carry.contains(&inner.condition) {
+					return None;
+				}
+				for slot in 0..inner.arguments.len() {
+					if carry.contains(&inner.arguments[slot]) {
+						for port in carried_through(&inner, u16::try_from(slot).unwrap())? {
+							carry.push(Link(id, port));
+						}
+					}
+				}
+			}
+			Node::BranchResults(results) => {
+				for port in 0..results.sources.len() {
+					if carry.contains(&results.sources[port]) {
+						ports.push(u16::try_from(port).unwrap());
+					}
+				}
+			}
+			_ => return None,
+		}
+	}
+	Some(ports)
+}
+
+/// The fences that consume `value` (the memory value, an identity output passing it on, or a
+/// branch output carrying it), into `found`; false when the value escapes or two fences
+/// consume it.
+fn consumers(
+	nodes: &[Node],
+	users: &[Vec<(u32, Link)>],
+	value: Link,
+	found: &mut Option<(u32, usize, Link)>,
+	depth: usize,
+) -> bool {
+	if depth > WALK_LIMIT {
+		return false;
+	}
+	for &(user, link) in &users[index(value.0)] {
+		if link != value {
+			continue;
+		}
+		match &nodes[index(user)] {
+			// the next access's buffer read
+			Node::Extract(_) => {}
+			// a branch that only carries it through (every branch returns it unchanged, nothing in
+			// a branch accesses it): it goes on at those outputs
+			Node::Match(matcher) => {
+				let matcher = matcher.lock();
+				for slot in 0..matcher.arguments.len() {
+					if matcher.arguments[slot] != link {
+						continue;
+					}
+					let Some(outputs) = carried_through(&matcher, u16::try_from(slot).unwrap()) else {
+						return false;
+					};
+					for port in outputs {
+						if !consumers(nodes, users, Link(user, port), found, depth + 1) {
+							return false;
+						}
+					}
+				}
+			}
+			// passed on unchanged: follow each output that carries it
+			Node::Identity(identity) => {
+				for slot in 0..identity.sources.len() {
+					if identity.sources[slot] == link
+						&& !consumers(nodes, users, Link(user, u16::try_from(slot).unwrap()), found, depth + 1)
+					{
+						return false;
+					}
+				}
+			}
+			Node::Fence(fence) => {
+				let carried = identity_source(nodes, value);
+				let Some(port) = (0..fence.sources.len()).find(|&slot| identity_source(nodes, fence.sources[slot]) == carried)
+				else {
+					return false;
+				};
+				if found.replace((user, port, carried)).is_some_and(|previous| previous != (user, port, carried)) {
+					return false;
+				}
+			}
+			// anything else lets the memory value escape: region results, calls, aggregates
+			_ => return false,
+		}
+	}
+	true
 }
 
 fn overwritten(nodes: &[Node], users: &[Vec<(u32, Link)>], accesses: &HashMap<Link, Vec<Link>>, store: &Access) -> bool {
 	// the store's own fence must order every access to its memory value
-	let Some((mut fence, mut port)) = next_fence(nodes, users, store.memory) else {
+	let Some((mut fence, mut port, _)) = next_fence(nodes, users, store.memory) else {
 		return false;
 	};
 	let Some(own_sources) = fence_sources(nodes, Link(fence, 0)) else {
@@ -609,8 +725,8 @@ fn overwritten(nodes: &[Node], users: &[Vec<(u32, Link)>], accesses: &HashMap<Li
 		return false;
 	}
 	for _ in 0..WALK_LIMIT {
-		let memory = Link(fence, u16::try_from(port).unwrap());
-		let Some((next, next_port)) = next_fence(nodes, users, memory) else {
+		// the memory value the next fence gets (past identities and carrying branches)
+		let Some((next, next_port, memory)) = next_fence(nodes, users, Link(fence, u16::try_from(port).unwrap())) else {
 			return false;
 		};
 		let Some(next_sources) = fence_sources(nodes, Link(next, 0)) else {
@@ -642,7 +758,7 @@ fn overwritten(nodes: &[Node], users: &[Vec<(u32, Link)>], accesses: &HashMap<Li
 mod tests {
 	use ir_graph::{
 		Link, Node,
-		operation::{Aggregate, Extract, Fence, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType},
+		operation::{Aggregate, Extract, Fence, Identity, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType},
 		region::Match,
 	};
 
@@ -862,6 +978,107 @@ mod tests {
 		let _ = store(&mut nodes, m1, 0x10, one, StoreType::I32_I16);
 		assert!(eliminate_dead_stores(&mut nodes));
 		assert_eq!(live_stores(&nodes), 1);
+	}
+
+	#[test]
+	fn removes_store_overwritten_through_identities() {
+		// the lifter's state join around a call: the memory lane passes through identities
+		// between the two stores' fences
+		let (mut nodes, m0) = setup();
+		let zero = Node::add_i32_into(&mut nodes, 0);
+		let one = Node::add_i32_into(&mut nodes, 1);
+		let m1 = store(&mut nodes, m0, 0x10, zero, StoreType::I32_I16);
+		let other = Node::add_null_into(&mut nodes);
+		let join = Identity::add_into(&mut nodes, [other, m1].into_iter().collect());
+		let again = Identity::add_into(&mut nodes, [Link(join, 1)].into_iter().collect());
+		let _ = store(&mut nodes, Link(again, 0), 0x10, one, StoreType::I32_I16);
+		assert!(eliminate_dead_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 1);
+	}
+
+	#[test]
+	fn keeps_store_whose_memory_escapes_through_an_identity() {
+		let (mut nodes, m0) = setup();
+		let zero = Node::add_i32_into(&mut nodes, 0);
+		let one = Node::add_i32_into(&mut nodes, 1);
+		let m1 = store(&mut nodes, m0, 0x10, zero, StoreType::I32_I16);
+		let join = Identity::add_into(&mut nodes, [m1].into_iter().collect());
+		let _escape = Aggregate::add_into(&mut nodes, alloc::vec![Link(join, 0)]);
+		let _ = store(&mut nodes, Link(join, 0), 0x10, one, StoreType::I32_I16);
+		assert!(!eliminate_dead_stores(&mut nodes));
+	}
+
+	/// A store, an if/else that hands the memory to its branches, and a store of the same bytes
+	/// on the if's memory output.
+	fn store_branch_store(on_false: Body, on_true: Body) -> Vec<Node> {
+		let (mut nodes, m0) = setup();
+		let zero = Node::add_i32_into(&mut nodes, 0);
+		let one = Node::add_i32_into(&mut nodes, 1);
+		let m1 = store(&mut nodes, m0, 0x10, zero, StoreType::I32_I16);
+		let condition = Node::add_i32_into(&mut nodes, 1);
+		let matcher = Match::add_if_into(
+			&mut nodes,
+			alloc::vec![m1],
+			condition,
+			|inner, arguments| alloc::vec![on_false(inner, Link(arguments, 0))],
+			|inner, arguments| alloc::vec![on_true(inner, Link(arguments, 0))],
+		);
+		let _ = store(&mut nodes, Link(matcher, 0), 0x10, one, StoreType::I32_I16);
+		nodes
+	}
+
+	#[test]
+	fn removes_store_overwritten_past_a_branch_that_carries_the_memory() {
+		let mut nodes = store_branch_store(nothing, nothing);
+		assert!(eliminate_dead_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 1);
+	}
+
+	/// A branch that hands the memory to an if/else of its own, which only carries it.
+	fn nested_carry(inner: &mut Vec<Node>, memory: Link) -> Link {
+		let condition = Node::add_i32_into(inner, 1);
+		let nested = Match::add_if_into(
+			inner,
+			alloc::vec![memory],
+			condition,
+			|_, arguments| alloc::vec![Link(arguments, 0)],
+			|_, arguments| alloc::vec![Link(arguments, 0)],
+		);
+		Link(nested, 0)
+	}
+
+	/// The same, with a read in one of the nested branches.
+	fn nested_read(inner: &mut Vec<Node>, memory: Link) -> Link {
+		let condition = Node::add_i32_into(inner, 1);
+		let nested = Match::add_if_into(
+			inner,
+			alloc::vec![memory],
+			condition,
+			|_, arguments| alloc::vec![Link(arguments, 0)],
+			|deeper, arguments| alloc::vec![read(deeper, Link(arguments, 0))],
+		);
+		Link(nested, 0)
+	}
+
+	#[test]
+	fn removes_store_overwritten_past_nested_carrying_branches() {
+		let mut nodes = store_branch_store(nested_carry, nothing);
+		assert!(eliminate_dead_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 1);
+	}
+
+	#[test]
+	fn keeps_store_a_nested_branch_reads() {
+		let mut nodes = store_branch_store(nested_read, nothing);
+		assert!(!eliminate_dead_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 2);
+	}
+
+	#[test]
+	fn keeps_store_a_branch_reads() {
+		let mut nodes = store_branch_store(nothing, read);
+		assert!(!eliminate_dead_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 2);
 	}
 
 	#[test]
