@@ -126,7 +126,54 @@ impl Coalescer {
 	// split never rejoins, so this ends at the coarsest congruence, and it finds cyclic
 	// equalities (a loop value and the memory class its store carries) that numbering
 	// from distinct values cannot.
+	//
+	// A trivial phi, whose incoming values (but itself) all have one number, is that value
+	// (a memory class's contents after a match none of whose arms rewrites it): it becomes a
+	// single-source copy and the numbering is redone, until none is left. Each phi turns
+	// into a copy at most once.
 	pub(crate) fn value_numbers(
+		count: usize,
+		copies: &[(u32, u32)],
+		phis: &[(u32, u32, Vec<u32>)],
+		literals: &[(u32, i64)],
+	) -> Vec<u32> {
+		let mut copies = copies.to_vec();
+		let mut phis = phis.to_vec();
+
+		loop {
+			let number = Self::number_once(count, &copies, &phis, literals);
+			let mut trivial = Vec::new();
+
+			for (k, (phi, _, incoming)) in phis.iter().enumerate() {
+				let own = number[usize::try_from(*phi).unwrap()];
+				let mut others = incoming
+					.iter()
+					.filter(|&&value| value != *phi && number[usize::try_from(value).unwrap()] != own);
+
+				if let Some(&first) = others.next() {
+					let n = number[usize::try_from(first).unwrap()];
+
+					// the rest are itself (a loop's back edge) or values numbered like it
+					if others.all(|&value| number[usize::try_from(value).unwrap()] == n) {
+						trivial.push((k, first));
+					}
+				}
+			}
+
+			if trivial.is_empty() {
+				return number;
+			}
+
+			for &(k, first) in trivial.iter().rev() {
+				let (phi, _, _) = phis.remove(k);
+
+				copies.retain(|&(_, to)| to != phi);
+				copies.push((first, phi));
+			}
+		}
+	}
+
+	fn number_once(
 		count: usize,
 		copies: &[(u32, u32)],
 		phis: &[(u32, u32, Vec<u32>)],
