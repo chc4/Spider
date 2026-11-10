@@ -180,6 +180,10 @@ pub struct Facts<'a> {
 	nodes: &'a [Node],
 	arguments: &'a [Bits],
 	memo: HashMap<Link, Bits>,
+	/// per match or loop node: the bits its inner regions' arguments have (a match's arguments,
+	/// a loop's carried fixpoint) and those of its outputs, every port computed at once (one port
+	/// at a time recomputed the inner regions per port and per level: exponential in the nesting)
+	regions: HashMap<u32, (Vec<Bits>, Vec<Bits>)>,
 }
 
 impl<'a> Facts<'a> {
@@ -187,24 +191,46 @@ impl<'a> Facts<'a> {
 	/// unknown).
 	#[must_use]
 	pub fn new(nodes: &'a [Node], arguments: &'a [Bits]) -> Self {
-		Self { nodes, arguments, memo: HashMap::new() }
+		Self { nodes, arguments, memo: HashMap::new(), regions: HashMap::new() }
 	}
 
 	/// The bits of the inner regions' arguments for the node at `id`: a match's arguments
 	/// (each branch's), a loop's carried values (the fixpoint); None for other nodes.
 	pub fn nested_arguments(&mut self, id: usize) -> Option<Vec<Bits>> {
-		match &self.nodes[id] {
-			Node::Match(matcher) => {
-				let arguments = matcher.lock().arguments.clone();
-				Some(arguments.iter().map(|&argument| self.of(argument)).collect())
-			}
-			Node::Repeat(repeat) => {
-				let repeat = repeat.lock();
-				let seeds: Vec<Bits> = repeat.arguments.iter().map(|&argument| self.of(argument)).collect();
-				Some(carried(&repeat, seeds).0)
-			}
-			_ => None,
+		self.region(id).map(|(arguments, _)| arguments.clone())
+	}
+
+	/// A match's or a loop's (inner arguments, outputs), computed once.
+	fn region(&mut self, id: usize) -> Option<&(Vec<Bits>, Vec<Bits>)> {
+		let key = u32::try_from(id).unwrap();
+		if !self.regions.contains_key(&key) {
+			let entry = match &self.nodes[id] {
+				Node::Match(matcher) => {
+					let matcher = matcher.lock();
+					let arguments: Vec<Bits> = matcher.arguments.iter().map(|&argument| self.of(argument)).collect();
+					let mut outputs: Option<Vec<Bits>> = None;
+					for branch in &matcher.branches {
+						let branch = branch.lock();
+						let sources = branch.results().sources.clone();
+						let mut facts = Facts::new(&branch.nodes, &arguments);
+						let bits: Vec<Bits> = sources.iter().map(|&source| facts.of(source)).collect();
+						outputs = Some(match outputs {
+							None => bits,
+							Some(previous) => previous.iter().zip(&bits).map(|(a, b)| a.join(*b)).collect(),
+						});
+					}
+					(arguments, outputs.unwrap_or_default())
+				}
+				Node::Repeat(repeat) => {
+					let repeat = repeat.lock();
+					let seeds: Vec<Bits> = repeat.arguments.iter().map(|&argument| self.of(argument)).collect();
+					carried(&repeat, seeds)
+				}
+				_ => return None,
+			};
+			self.regions.insert(key, entry);
 		}
+		self.regions.get(&key)
 	}
 
 	/// The bits of the value at `link`.
@@ -228,11 +254,8 @@ impl<'a> Facts<'a> {
 			Node::RepeatArguments(_) if link.0 == Repeat::ARGUMENTS_ID => {
 				self.arguments.get(usize::from(link.1)).copied().unwrap_or(Bits::TOP)
 			}
-			Node::Repeat(repeat) => {
-				let repeat = repeat.lock();
-				let seeds: Vec<Bits> = repeat.arguments.iter().map(|&argument| self.of(argument)).collect();
-				let (_, results) = carried(&repeat, seeds);
-				results.get(usize::from(link.1)).copied().unwrap_or(Bits::TOP)
+			Node::Repeat(_) | Node::Match(_) => {
+				self.region(index(link)).and_then(|(_, outputs)| outputs.get(usize::from(link.1)).copied()).unwrap_or(Bits::TOP)
 			}
 			Node::MemoryLoad(load) if link.1 == 0 => match load.kind {
 				LoadType::I32_U8 => Bits { must0: 0xff, must1: 0 },
@@ -244,18 +267,6 @@ impl<'a> Facts<'a> {
 			Node::IntegerBinaryOperation(operation) if operation.kind == Type::I32 => {
 				let (lhs, rhs) = (self.of(operation.lhs), self.of(operation.rhs));
 				binary(operation.operator, lhs, rhs)
-			}
-			Node::Match(matcher) => {
-				let matcher = matcher.lock();
-				let arguments: Vec<Bits> = matcher.arguments.iter().map(|&argument| self.of(argument)).collect();
-				let mut joined: Option<Bits> = None;
-				for branch in &matcher.branches {
-					let branch = branch.lock();
-					let result = branch.results().sources[usize::from(link.1)];
-					let bits = Facts::new(&branch.nodes, &arguments).of(result);
-					joined = Some(joined.map_or(bits, |previous| previous.join(bits)));
-				}
-				joined.unwrap_or(Bits::TOP)
 			}
 			_ => Bits::TOP,
 		}
@@ -425,10 +436,8 @@ fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 						nested.push((id, arguments));
 					}
 				}
-				Node::Repeat(repeat) => {
-					let repeat = repeat.lock();
-					let seeds: Vec<Bits> = repeat.arguments.iter().map(|&argument| facts.of(argument)).collect();
-					let (carries, _) = carried(&repeat, seeds);
+				Node::Repeat(_) => {
+					let carries = facts.nested_arguments(id).unwrap_or_default();
 					if carries.iter().any(|bits| *bits != Bits::TOP) {
 						nested.push((id, carries));
 					}
