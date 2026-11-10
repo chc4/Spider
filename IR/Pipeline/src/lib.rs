@@ -84,6 +84,7 @@ impl Optimizer {
 		changed |= optimizations.eliminate_dead_stores
 			&& memory_chain::eliminate_dead_stores(region.nodes_mut());
 		changed |= optimizations.eliminate_dead_stores && memory_chain::untie_dead_reads(region.nodes_mut());
+		changed |= optimizations.eliminate_dead_stores && memory_chain::eliminate_redundant_stores(region.nodes_mut());
 		changed |=
 			optimization_stages.isle_rewrites && isle::run(region.nodes_mut(), optimizations);
 

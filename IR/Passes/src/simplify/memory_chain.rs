@@ -615,6 +615,93 @@ fn untie_region(nodes: &mut [Node]) -> bool {
 	!untied.is_empty()
 }
 
+/// Removes each store of the value its bytes already hold: the last definition of the bytes on
+/// the chain (walk_back) is a store of the same value (the same link, or equal constants within
+/// the store's width) or a load of those bytes whose result is the value stored. Into a branch:
+/// a store with a constant value whose walk reaches the branch's memory argument is checked
+/// against the parent's last definition at the match. With the forwarding of a var's contents
+/// through regions (forward_loads, hoist_loads_from_branches), this is the store half of
+/// promoting the var to values across the region: the stores stay (the var memory is
+/// observable by calls, yields and the script's end) but none rewrites what is there.
+#[must_use = "propagate whether this pass changed the graph"]
+pub fn eliminate_redundant_stores(nodes: &mut [Node]) -> bool {
+	let accesses = accesses_by_memory(nodes);
+	let mut redundant: Vec<(usize, u32)> = Vec::new();
+	for id in 0..nodes.len() {
+		let Some((access, Kind::Store)) = access_of(nodes, id) else { continue };
+		let Node::MemoryStore(store) = &nodes[id] else { continue };
+		let value = store.source;
+		let found = match walk_back(nodes, &accesses, &access) {
+			Walk::Found(Source::Store(previous)) => match &nodes[index(previous)] {
+				Node::MemoryStore(earlier) => same_value(nodes, earlier.source, nodes, value, access.width),
+				_ => false,
+			},
+			Walk::Found(Source::Load(load)) => identity_source(nodes, value) == Link(load, 0),
+			Walk::Boundary(_) | Walk::Unknown => false,
+		};
+		if found {
+			redundant.push((id, access.buffer));
+		}
+	}
+	let mut changed = !redundant.is_empty();
+	for &(id, buffer) in &redundant {
+		nodes[id] = Node::Identity(Identity {
+			sources: iter::once(Link(buffer, 1)).collect(),
+		});
+	}
+	// the stores of the branches that reach a branch's memory argument
+	for id in 0..nodes.len() {
+		let Node::Match(matcher) = &nodes[id] else { continue };
+		let matcher = Arc::clone(matcher);
+		let matcher = matcher.lock();
+		for branch in &matcher.branches {
+			let mut branch = branch.lock();
+			let inner = &mut branch.nodes;
+			let inner_accesses = accesses_by_memory(inner);
+			let mut gone: Vec<(usize, u32)> = Vec::new();
+			for sid in 0..inner.len() {
+				let Some((access, Kind::Store)) = access_of(inner, sid) else { continue };
+				let Node::MemoryStore(store) = &inner[sid] else { continue };
+				let Some(constant_value) = constant(inner, store.source) else { continue };
+				let Walk::Boundary(port) = walk_back(inner, &inner_accesses, &access) else { continue };
+				let Some(&argument) = matcher.arguments.get(usize::from(port)) else { continue };
+				let outside = Access { memory: identity_source(nodes, argument), ..access };
+				if let Walk::Found(Source::Store(previous)) = walk_back(nodes, &accesses, &outside) {
+					if let Node::MemoryStore(earlier) = &nodes[index(previous)] {
+						if constant(nodes, earlier.source).is_some_and(|c| masked(c, access.width) == masked(constant_value, access.width)) {
+							gone.push((sid, access.buffer));
+						}
+					}
+				}
+			}
+			changed |= !gone.is_empty();
+			for &(sid, buffer) in &gone {
+				inner[sid] = Node::Identity(Identity {
+					sources: iter::once(Link(buffer, 1)).collect(),
+				});
+			}
+		}
+	}
+	changed
+}
+
+/// The low `width` bytes of a constant (what a store of it leaves in memory).
+fn masked(value: i64, width: i64) -> i64 {
+	if width >= 8 { value } else { value & ((1_i64 << (8 * width)) - 1) }
+}
+
+/// Whether two stored values put the same bytes in memory: one value, or equal constants within
+/// the store's width.
+fn same_value(a_nodes: &[Node], a: Link, b_nodes: &[Node], b: Link, width: i64) -> bool {
+	if identity_source(a_nodes, a) == identity_source(b_nodes, b) {
+		return true;
+	}
+	match (constant(a_nodes, a), constant(b_nodes, b)) {
+		(Some(x), Some(y)) => masked(x, width) == masked(y, width),
+		_ => false,
+	}
+}
+
 /// The nodes of a region reachable from its results node and its exports.
 fn live_nodes(nodes: &[Node]) -> Vec<bool> {
 	let mut live = alloc::vec![false; nodes.len()];
@@ -860,7 +947,7 @@ mod tests {
 		region::Match,
 	};
 
-	use super::{eliminate_dead_stores, forward_loads, hoist_loads_from_branches, untie_dead_reads};
+	use super::{eliminate_dead_stores, eliminate_redundant_stores, forward_loads, hoist_loads_from_branches, untie_dead_reads};
 
 	/// The lifter's access shape: buffer read, access, fence joining the memory value.
 	fn store(nodes: &mut Vec<Node>, memory: Link, offset: i32, value: Link, kind: StoreType) -> Link {
@@ -1226,6 +1313,76 @@ mod tests {
 		let fence = Fence::add_into(&mut nodes, [m0, flags, state].into_iter().collect());
 		assert!(!untie_dead_reads(&mut nodes));
 		assert!(matches!(nodes[fence as usize], Node::Fence(_)));
+	}
+
+	#[test]
+	fn removes_store_of_the_stored_value() {
+		let (mut nodes, m0) = setup();
+		let one = Node::add_i32_into(&mut nodes, 1);
+		let again = Node::add_i32_into(&mut nodes, 1);
+		let m1 = store(&mut nodes, m0, 0x10, one, StoreType::I32_I16);
+		let _ = store(&mut nodes, m1, 0x10, again, StoreType::I32_I16);
+		assert!(eliminate_redundant_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 1);
+	}
+
+	#[test]
+	fn removes_store_of_the_loaded_value() {
+		let (mut nodes, m0) = setup();
+		let (loaded, m1) = load(&mut nodes, m0, 0x10, LoadType::I32_U16);
+		let _ = store(&mut nodes, m1, 0x10, Link(loaded, 0), StoreType::I32_I16);
+		assert!(eliminate_redundant_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 0);
+	}
+
+	#[test]
+	fn keeps_store_of_another_value() {
+		let (mut nodes, m0) = setup();
+		let one = Node::add_i32_into(&mut nodes, 1);
+		let two = Node::add_i32_into(&mut nodes, 2);
+		let m1 = store(&mut nodes, m0, 0x10, one, StoreType::I32_I16);
+		let _ = store(&mut nodes, m1, 0x10, two, StoreType::I32_I16);
+		assert!(!eliminate_redundant_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 2);
+	}
+
+	#[test]
+	fn keeps_store_after_a_call_like_sibling() {
+		// an unknown sibling on the chain (a call's state) between the two stores
+		let (mut nodes, m0) = setup();
+		let one = Node::add_i32_into(&mut nodes, 1);
+		let m1 = store(&mut nodes, m0, 0x10, one, StoreType::I32_I16);
+		let call = Node::add_null_into(&mut nodes);
+		let joined = Link(Fence::add_into(&mut nodes, [m1, call].into_iter().collect()), 0);
+		let _ = store(&mut nodes, joined, 0x10, one, StoreType::I32_I16);
+		assert!(!eliminate_redundant_stores(&mut nodes));
+		assert_eq!(live_stores(&nodes), 2);
+	}
+
+	#[test]
+	fn removes_branch_store_of_the_value_stored_before() {
+		// var = 1; if (c) { var = 0; } else { var = 1; }: the else store rewrites the 1
+		let (mut nodes, m0) = setup();
+		let one = Node::add_i32_into(&mut nodes, 1);
+		let m1 = store(&mut nodes, m0, 0x10, one, StoreType::I32_I16);
+		let condition = Node::add_i32_into(&mut nodes, 1);
+		let _ = Match::add_if_into(
+			&mut nodes,
+			alloc::vec![m1],
+			condition,
+			|inner, arguments| {
+				let zero = Node::add_i32_into(inner, 0);
+				alloc::vec![store(inner, Link(arguments, 0), 0x10, zero, StoreType::I32_I16)]
+			},
+			|inner, arguments| {
+				let one = Node::add_i32_into(inner, 1);
+				alloc::vec![store(inner, Link(arguments, 0), 0x10, one, StoreType::I32_I16)]
+			},
+		);
+		assert!(eliminate_redundant_stores(&mut nodes));
+		let Some(Node::Match(matcher)) = nodes.iter().find(|node| matches!(node, Node::Match(_))) else { unreachable!() };
+		let stores: Vec<usize> = matcher.lock().branches.iter().map(|b| live_stores(&b.lock().nodes)).collect();
+		assert_eq!(stores, alloc::vec![1, 0]);
 	}
 
 	#[test]
