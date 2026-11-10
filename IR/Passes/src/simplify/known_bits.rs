@@ -29,7 +29,7 @@ use ir_graph::{
 	Link, Node,
 	operation::{
 		Identity, LoadType,
-		integer::{BinaryOperator, CompareOperator, Type},
+		integer::{BinaryOperator, CompareOperation, CompareOperator, Type},
 	},
 	region::{Branch, Repeat},
 	tracer::identity_source,
@@ -175,18 +175,40 @@ fn index(link: Link) -> usize {
 
 /// Known bits of a region's values, given its arguments' (a match's arguments seen from inside
 /// one of its branches; unknown for a loop body or a function).
-struct Facts<'a> {
+/// The known bits of a region's values, from the bits of its arguments (computed on demand).
+pub struct Facts<'a> {
 	nodes: &'a [Node],
 	arguments: &'a [Bits],
 	memo: HashMap<Link, Bits>,
 }
 
 impl<'a> Facts<'a> {
-	fn new(nodes: &'a [Node], arguments: &'a [Bits]) -> Self {
+	/// The facts of `nodes`, a region whose arguments have the bits `arguments` (missing ones
+	/// unknown).
+	#[must_use]
+	pub fn new(nodes: &'a [Node], arguments: &'a [Bits]) -> Self {
 		Self { nodes, arguments, memo: HashMap::new() }
 	}
 
-	fn of(&mut self, link: Link) -> Bits {
+	/// The bits of the inner regions' arguments for the node at `id`: a match's arguments
+	/// (each branch's), a loop's carried values (the fixpoint); None for other nodes.
+	pub fn nested_arguments(&mut self, id: usize) -> Option<Vec<Bits>> {
+		match &self.nodes[id] {
+			Node::Match(matcher) => {
+				let arguments = matcher.lock().arguments.clone();
+				Some(arguments.iter().map(|&argument| self.of(argument)).collect())
+			}
+			Node::Repeat(repeat) => {
+				let repeat = repeat.lock();
+				let seeds: Vec<Bits> = repeat.arguments.iter().map(|&argument| self.of(argument)).collect();
+				Some(carried(&repeat, seeds).0)
+			}
+			_ => None,
+		}
+	}
+
+	/// The bits of the value at `link`.
+	pub fn of(&mut self, link: Link) -> Bits {
 		if let Some(&bits) = self.memo.get(&link) {
 			return bits;
 		}
@@ -238,6 +260,25 @@ impl<'a> Facts<'a> {
 			_ => Bits::TOP,
 		}
 	}
+}
+
+/// A comparison of a 0/1 value b with 0 or 1 that tests b: b, and whether it is b's complement
+/// (`b == 1`, `b != 0` are b; `b == 0`, `b != 1` its complement).
+fn boolean_test(compare: &CompareOperation, lhs: Bits, rhs: Bits) -> Option<(Link, bool)> {
+	if compare.kind != Type::I32 {
+		return None;
+	}
+	let equal = match compare.operator {
+		CompareOperator::Equal => true,
+		CompareOperator::NotEqual => false,
+		_ => return None,
+	};
+	let (value, bits, k) = match (lhs.value(), rhs.value()) {
+		(None, Some(k)) => (compare.lhs, lhs, k),
+		(Some(k), None) => (compare.rhs, rhs, k),
+		_ => return None,
+	};
+	(k <= 1 && bits.must0 & !1 == 0).then_some((value, equal == (k == 0)))
 }
 
 /// A loop's carried values and its results: a fixpoint from the seeds, each round joining what
@@ -363,6 +404,9 @@ fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 					let (lhs, rhs) = (facts.of(operation.lhs), facts.of(operation.rhs));
 					if let Some(result) = decided(operation.operator, lhs, rhs) {
 						rewrites.push((id, Rewrite::Constant(u32::from(result))));
+					} else if let Some((value, false)) = boolean_test(operation, lhs, rhs) {
+						// b == 1 and b != 0 of a 0/1 value are b
+						rewrites.push((id, Rewrite::Source(value)));
 					}
 				}
 				Node::Match(matcher) => {
@@ -371,22 +415,9 @@ fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 					if matcher.branches.len() == 2 {
 						let source = identity_source(nodes, matcher.condition);
 						if let Node::IntegerCompareOperation(compare) = &nodes[index(source)] {
-							let equal = match compare.operator {
-								CompareOperator::Equal => Some(true),
-								CompareOperator::NotEqual => Some(false),
-								_ => None,
-							};
-							let (l, r) = (facts.of(compare.lhs), facts.of(compare.rhs));
-							let pair = match (l.value(), r.value()) {
-								(None, Some(k)) => Some((compare.lhs, l, k)),
-								(Some(k), None) => Some((compare.rhs, r, k)),
-								_ => None,
-							};
-							if let (Some(equal), Some((value, bits, k @ (0 | 1)))) = (equal, pair) {
-								if compare.kind == Type::I32 && bits.must0 & !1 == 0 {
-									// b == 1 and b != 0 are b; b == 0 and b != 1 its complement
-									conditions.push((id, value, equal == (k == 0)));
-								}
+							let (lhs, rhs) = (facts.of(compare.lhs), facts.of(compare.rhs));
+							if let Some((value, swap)) = boolean_test(compare, lhs, rhs) {
+								conditions.push((id, value, swap));
 							}
 						}
 					}
