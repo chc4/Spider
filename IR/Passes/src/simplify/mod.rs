@@ -6,6 +6,7 @@ mod common_node_eliminator;
 
 pub mod control_folder;
 pub mod isle;
+pub mod known_bits;
 pub mod memory_chain;
 
 use ir_graph::{

@@ -425,6 +425,15 @@ define_optimizations!(
 	),
 	(
 		[],
+		simplify_known_bits,
+		KnownBitsSimplification,
+		"simplify-known-bits",
+		Two,
+		IntegerConstantFolding,
+		"Fold or drop integer operations the known zero and one bits of their operands decide."
+	),
+	(
+		[],
 		eliminate_dead_stores,
 		EliminateDeadStores,
 		"eliminate-dead-stores",

@@ -11,7 +11,7 @@ use ir_passes::{
 	catalog::{OptimizationStages, Optimizations},
 	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition},
 	normalize::{ConstantIsolator, DeadPortEliminator, TopologicalCompactor, identity},
-	simplify::{CommonNodeEliminator, control_folder, isle, memory_chain},
+	simplify::{CommonNodeEliminator, control_folder, isle, known_bits, memory_chain},
 };
 
 /// Provide the resolved policy consumed by one optimizer run.
@@ -81,6 +81,7 @@ impl Optimizer {
 			&& memory_chain::forward_loads(region.nodes_mut());
 		changed |= optimizations.hoist_loads_from_branches
 			&& memory_chain::hoist_loads_from_branches(region.nodes_mut());
+		changed |= optimizations.simplify_known_bits && known_bits::simplify(region.nodes_mut());
 		changed |= optimizations.eliminate_dead_stores
 			&& memory_chain::eliminate_dead_stores(region.nodes_mut());
 		changed |= optimizations.eliminate_dead_stores && memory_chain::untie_dead_reads(region.nodes_mut());
