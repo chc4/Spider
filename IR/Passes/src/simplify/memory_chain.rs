@@ -541,6 +541,104 @@ pub fn hoist_loads_from_branches(nodes: &mut Vec<Node>) -> bool {
 	changed
 }
 
+/// Turns each fence that orders at most one source after cell reads whose value nothing uses (the
+/// buffer read a forwarded load leaves behind: `Fence(memory, buffer.state, buffer.state)`) into
+/// an identity: a read nobody uses orders nothing, and a cell read cannot trap. A fence joining
+/// two or more other sources (the lanes around a call) keeps its ordering. Without this the
+/// memory value differs between the branches of a match that read and forwarded a var on one
+/// path only, and the match keeps a port that is the same memory on every path. The nested
+/// regions too: a parent's load forwarding leaves these reads in branches already optimized.
+#[must_use = "propagate whether this pass changed the graph"]
+pub fn untie_dead_reads(nodes: &mut [Node]) -> bool {
+	let mut changed = untie_region(nodes);
+	for node in nodes.iter() {
+		match node {
+			// a nested region is not given its own identity removal before its parent's next
+			// round: do it here, so the parent's invariant ports see the arguments
+			Node::Match(matcher) => {
+				for branch in &matcher.lock().branches {
+					let mut branch = branch.lock();
+					if untie_dead_reads(&mut branch.nodes) {
+						crate::normalize::identity::remove(&mut branch.nodes);
+						changed = true;
+					}
+				}
+			}
+			Node::Repeat(repeat) => {
+				let mut repeat = repeat.lock();
+				if untie_dead_reads(&mut repeat.nodes) {
+					crate::normalize::identity::remove(&mut repeat.nodes);
+					changed = true;
+				}
+			}
+			_ => {}
+		}
+	}
+	changed
+}
+
+fn untie_region(nodes: &mut [Node]) -> bool {
+	// uses by live nodes only (reachable from the region's results and exports): a forwarded load
+	// stays in the region, dead, until trimming, and still names its buffer
+	let live = live_nodes(nodes);
+	let mut value_used = alloc::vec![false; nodes.len()];
+	for (id, node) in nodes.iter().enumerate() {
+		if !live[id] {
+			continue;
+		}
+		node.for_each_outer(|link| {
+			if link.1 == MutableGet::RESULT_PORT {
+				value_used[index(link.0)] = true;
+			}
+		});
+	}
+	let dead_read = |link: Link| {
+		let source = identity_source(nodes, link);
+		matches!(nodes[index(source.0)], Node::MutableGet(_))
+			&& source.1 == MutableGet::STATE_PORT
+			&& !value_used[index(source.0)]
+	};
+	let untied: Vec<usize> = (0..nodes.len())
+		.filter(|&id| match &nodes[id] {
+			Node::Fence(fence) => {
+				let sources = &fence.sources;
+				sources.len() > 1 && (0..sources.len()).filter(|&slot| !dead_read(sources[slot])).count() <= 1
+			}
+			_ => false,
+		})
+		.collect();
+	for &id in &untied {
+		let Node::Fence(fence) = &nodes[id] else { unreachable!() };
+		let sources = fence.sources.clone();
+		nodes[id] = Node::Identity(Identity { sources });
+	}
+	!untied.is_empty()
+}
+
+/// The nodes of a region reachable from its results node and its exports.
+fn live_nodes(nodes: &[Node]) -> Vec<bool> {
+	let mut live = alloc::vec![false; nodes.len()];
+	let mut work: Vec<usize> = (0..nodes.len())
+		.filter(|&id| {
+			matches!(
+				nodes[id],
+				Node::FunctionResults(_) | Node::BranchResults(_) | Node::RepeatResults(_) | Node::Export(_)
+			)
+		})
+		.collect();
+	while let Some(id) = work.pop() {
+		if mem::replace(&mut live[id], true) {
+			continue;
+		}
+		nodes[id].for_each_outer(|link| {
+			if !live[index(link.0)] {
+				work.push(index(link.0));
+			}
+		});
+	}
+	live
+}
+
 /// Removes each store whose bytes are stored again before anything can read them.
 ///
 /// # Panics
@@ -758,11 +856,11 @@ fn overwritten(nodes: &[Node], users: &[Vec<(u32, Link)>], accesses: &HashMap<Li
 mod tests {
 	use ir_graph::{
 		Link, Node,
-		operation::{Aggregate, Extract, Fence, Identity, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType},
+		operation::{Aggregate, Export, Extract, Fence, Identity, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType},
 		region::Match,
 	};
 
-	use super::{eliminate_dead_stores, forward_loads, hoist_loads_from_branches};
+	use super::{eliminate_dead_stores, forward_loads, hoist_loads_from_branches, untie_dead_reads};
 
 	/// The lifter's access shape: buffer read, access, fence joining the memory value.
 	fn store(nodes: &mut Vec<Node>, memory: Link, offset: i32, value: Link, kind: StoreType) -> Link {
@@ -1079,6 +1177,55 @@ mod tests {
 		let mut nodes = store_branch_store(nothing, read);
 		assert!(!eliminate_dead_stores(&mut nodes));
 		assert_eq!(live_stores(&nodes), 2);
+	}
+
+	#[test]
+	fn unties_fence_after_dead_read() {
+		// a buffer read left by a forwarded load: Fence(memory, buffer.state, buffer.state)
+		let (mut nodes, m0) = setup();
+		let content = Extract::add_into(&mut nodes, m0, 0);
+		let (_, state) = MutableGet::add_into(&mut nodes, content);
+		let fence = Fence::add_into(&mut nodes, [m0, state, state].into_iter().collect());
+		assert!(untie_dead_reads(&mut nodes));
+		assert!(matches!(nodes[fence as usize], Node::Identity(_)));
+	}
+
+	#[test]
+	fn keeps_fence_after_used_read() {
+		let (mut nodes, m0) = setup();
+		let content = Extract::add_into(&mut nodes, m0, 0);
+		let (buffer, state) = MutableGet::add_into(&mut nodes, content);
+		let fence = Fence::add_into(&mut nodes, [m0, state].into_iter().collect());
+		// a live use: reachable from an export (a root of the region)
+		let user = Aggregate::add_into(&mut nodes, alloc::vec![buffer]);
+		let _ = Export::add_into(&mut nodes, "used".into(), user);
+		assert!(!untie_dead_reads(&mut nodes));
+		assert!(matches!(nodes[fence as usize], Node::Fence(_)));
+	}
+
+	#[test]
+	fn unties_fence_after_read_used_only_by_a_dead_node() {
+		// the forwarded load stays in the region, dead, still naming its buffer
+		let (mut nodes, m0) = setup();
+		let content = Extract::add_into(&mut nodes, m0, 0);
+		let (buffer, state) = MutableGet::add_into(&mut nodes, content);
+		let _dead = Aggregate::add_into(&mut nodes, alloc::vec![buffer]);
+		let fence = Fence::add_into(&mut nodes, [m0, state, state].into_iter().collect());
+		let _ = Export::add_into(&mut nodes, "memory".into(), Link(fence, 0));
+		assert!(untie_dead_reads(&mut nodes));
+		assert!(matches!(nodes[fence as usize], Node::Identity(_)));
+	}
+
+	#[test]
+	fn keeps_fence_joining_two_lanes() {
+		// the lanes around a call: the ordering of the two is the point
+		let (mut nodes, m0) = setup();
+		let flags = Node::add_null_into(&mut nodes);
+		let content = Extract::add_into(&mut nodes, m0, 0);
+		let (_, state) = MutableGet::add_into(&mut nodes, content);
+		let fence = Fence::add_into(&mut nodes, [m0, flags, state].into_iter().collect());
+		assert!(!untie_dead_reads(&mut nodes));
+		assert!(matches!(nodes[fence as usize], Node::Fence(_)));
 	}
 
 	#[test]
