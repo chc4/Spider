@@ -22,6 +22,7 @@
 //! them to the branches of its matches and the bodies of its loops too, with the facts of their
 //! arguments (a loop's carried values: a fixpoint from the seeds over what the body returns).
 
+use alloc::sync::Arc;
 use core::iter;
 
 use hashbrown::HashMap;
@@ -31,9 +32,10 @@ use ir_graph::{
 		Identity, LoadType,
 		integer::{BinaryOperator, CompareOperation, CompareOperator, Type},
 	},
-	region::{Branch, Repeat},
+	region::{Branch, Match, Repeat},
 	tracer::identity_source,
 };
+use parking_lot::Mutex;
 
 use crate::normalize::identity;
 
@@ -372,13 +374,57 @@ fn decided(operator: CompareOperator, lhs: Bits, rhs: Bits) -> Option<bool> {
 	}
 }
 
-/// Applies the known-bits rewrites to a region and the branches of its matches.
+/// What one known-bits pass changed.
 #[must_use = "propagate whether this pass changed the graph"]
-pub fn simplify(nodes: &mut Vec<Node>) -> bool {
+pub struct Simplified {
+	/// Whether anything changed, in the region or in a region nested in it.
+	pub changed: bool,
+	/// The region's matches whose branches changed.
+	pub matches: Vec<Arc<Mutex<Match>>>,
+	/// The region's loops whose bodies changed.
+	pub repeats: Vec<Arc<Mutex<Repeat>>>,
+}
+
+/// Applies the known-bits rewrites to a region and to the regions nested in it, which see their
+/// arguments' facts.
+///
+/// A nested region is optimized before the region around it, so the rewrites made in it here
+/// can leave work for its own passes: the regions it reports must be optimized again.
+pub fn simplify(nodes: &mut Vec<Node>) -> Simplified {
 	simplify_with(nodes, &[])
 }
 
-fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
+/// Replaces every use of a region argument whose bits are all known with that constant, so the
+/// region's passes see it as one (a constant passed into a match is the constant written in its
+/// branch). Whether any use changed.
+fn constant_arguments(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
+	let mut changed = false;
+	for (port, bits) in arguments.iter().enumerate() {
+		let Some(value) = bits.value() else { continue };
+		// a branch's arguments and a loop's are both node 0
+		let argument = Link(Branch::ARGUMENTS_ID, u16::try_from(port).unwrap());
+		let mut used = false;
+		for node in nodes.iter() {
+			node.for_each_outer(|link| used |= link == argument);
+		}
+		if !used {
+			continue;
+		}
+		let constant = Node::add_i32_into(nodes, value.cast_signed());
+		for node in nodes.iter_mut() {
+			node.for_each_mut_outer(|link| {
+				if *link == argument {
+					*link = constant;
+				}
+			});
+		}
+		changed = true;
+	}
+	changed
+}
+
+fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> Simplified {
+	let arguments_replaced = constant_arguments(nodes, arguments);
 	let mut rewrites: Vec<(usize, Rewrite)> = Vec::new();
 	let mut nested: Vec<(usize, Vec<Bits>)> = Vec::new();
 	// two-way matches on `b == k` / `b != k` (k 0 or 1) of a 0/1 value b: the new condition b, and
@@ -446,7 +492,7 @@ fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 			}
 		}
 	}
-	let mut changed = false;
+	let mut changed = arguments_replaced;
 	for (id, rewrite) in rewrites {
 		// already in the form the rewrite gives (a constant whose node is that constant)
 		let source = match rewrite {
@@ -465,29 +511,36 @@ fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 		}
 		changed = true;
 	}
+	let (mut matches, mut repeats) = (Vec::new(), Vec::new());
 	for (id, arguments) in nested {
 		match &nodes[id] {
-			Node::Match(matcher) => {
-				let matcher = matcher.lock();
-				for branch in &matcher.branches {
+			Node::Match(region) => {
+				let mut changed_here = false;
+				for branch in &region.lock().branches {
 					let mut branch = branch.lock();
-					if simplify_with(&mut branch.nodes, &arguments) {
+					if simplify_with(&mut branch.nodes, &arguments).changed {
 						identity::remove(&mut branch.nodes);
-						changed = true;
+						changed_here = true;
 					}
 				}
+				if changed_here {
+					matches.push(Arc::clone(region));
+					changed = true;
+				}
 			}
-			Node::Repeat(repeat) => {
-				let mut repeat = repeat.lock();
-				if simplify_with(&mut repeat.nodes, &arguments) {
+			Node::Repeat(region) => {
+				let mut repeat = region.lock();
+				if simplify_with(&mut repeat.nodes, &arguments).changed {
 					identity::remove(&mut repeat.nodes);
+					drop(repeat);
+					repeats.push(Arc::clone(region));
 					changed = true;
 				}
 			}
 			_ => {}
 		}
 	}
-	changed
+	Simplified { changed, matches, repeats }
 }
 
 enum Rewrite {

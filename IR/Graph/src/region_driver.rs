@@ -46,7 +46,8 @@ where
 	run_region_unbounded(Region::Branch(guard), handler);
 }
 
-fn run_match<H>(region: &Arc<Mutex<Match>>, handler: &mut H)
+/// Visits every region of a match's branches, deepest first.
+pub fn run_match<H>(region: &Arc<Mutex<Match>>, handler: &mut H)
 where
 	H: FnMut(Region),
 {
@@ -57,7 +58,8 @@ where
 	}
 }
 
-fn run_repeat<H>(region: &Arc<Mutex<Repeat>>, handler: &mut H)
+/// Visits every region of a loop's body, deepest first.
+pub fn run_repeat<H>(region: &Arc<Mutex<Repeat>>, handler: &mut H)
 where
 	H: FnMut(Region),
 {

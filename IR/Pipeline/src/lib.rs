@@ -58,12 +58,14 @@ impl Optimizer {
 		}
 	}
 
+	/// One round of the generic passes: whether it changed anything, and the nested regions known
+	/// bits rewrote (known_bits::Simplified), which must be optimized again.
 	fn run_generic_round(
 		&mut self,
 		region: &mut Region,
 		optimizations: &Optimizations,
 		optimization_stages: OptimizationStages,
-	) -> bool {
+	) -> (bool, Option<known_bits::Simplified>) {
 		let mut changed = false;
 
 		changed |= optimization_stages.control_folder
@@ -81,7 +83,8 @@ impl Optimizer {
 			&& memory_chain::forward_loads(region.nodes_mut());
 		changed |= optimizations.hoist_loads_from_branches
 			&& memory_chain::hoist_loads_from_branches(region.nodes_mut());
-		changed |= optimizations.simplify_known_bits && known_bits::simplify(region.nodes_mut());
+		let simplified = optimizations.simplify_known_bits.then(|| known_bits::simplify(region.nodes_mut()));
+		changed |= simplified.as_ref().is_some_and(|simplified| simplified.changed);
 		changed |= optimizations.eliminate_dead_stores
 			&& memory_chain::eliminate_dead_stores(region.nodes_mut());
 		changed |= optimizations.eliminate_dead_stores && memory_chain::untie_dead_reads(region.nodes_mut());
@@ -89,7 +92,29 @@ impl Optimizer {
 		changed |=
 			optimization_stages.isle_rewrites && isle::run(region.nodes_mut(), optimizations);
 
-		changed
+		(changed, simplified)
+	}
+
+	/// Optimizes again, deepest first, the regions nested in a region that a pass running on it
+	/// rewrote: they were optimized before it, so what the rewrite enables in them would be left
+	/// undone, and the result would depend on the order regions are visited in.
+	fn reoptimize_nested(
+		&mut self,
+		simplified: &known_bits::Simplified,
+		configuration: &OptimizationConfiguration,
+		optimization_stages: OptimizationStages,
+		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> bool,
+	) {
+		let mut visit = |mut region: Region| {
+			self.optimize_region(&mut region, configuration, optimization_stages, lower_target_nodes);
+			self.finalize(&mut region);
+		};
+		for region in &simplified.matches {
+			region_driver::run_match(region, &mut visit);
+		}
+		for region in &simplified.repeats {
+			region_driver::run_repeat(region, &mut visit);
+		}
 	}
 
 	fn optimize_region(
@@ -102,7 +127,11 @@ impl Optimizer {
 		let optimizations = &configuration.optimizations;
 
 		for _ in 0..configuration.round_limit {
-			if self.run_generic_round(region, optimizations, optimization_stages) {
+			let (changed, simplified) = self.run_generic_round(region, optimizations, optimization_stages);
+			if let Some(simplified) = &simplified {
+				self.reoptimize_nested(simplified, configuration, optimization_stages, lower_target_nodes);
+			}
+			if changed {
 				identity::remove(region.nodes_mut());
 				continue;
 			}
