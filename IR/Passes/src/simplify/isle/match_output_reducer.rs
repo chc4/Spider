@@ -64,10 +64,10 @@ impl BinaryMatch {
 			IntegerConstant::at(&self.on_true, output_port),
 		) {
 			(Some(IntegerConstant::I32(constant)), None) => {
-				(constant, ArgumentComparison::at(&self.on_true, output_port)?, false)
+				(constant, ArgumentComparison::at(&self.on_true, output_port, &self.arguments, nodes)?, false)
 			}
 			(None, Some(IntegerConstant::I32(constant))) => {
-				(constant, ArgumentComparison::at(&self.on_false, output_port)?, true)
+				(constant, ArgumentComparison::at(&self.on_false, output_port, &self.arguments, nodes)?, true)
 			}
 			(Some(_) | None, Some(_) | None) => return None,
 		};
@@ -143,12 +143,17 @@ impl BinaryMatch {
 	}
 }
 
-/// An i32 comparison whose operands are match arguments or constants, which can therefore
-/// be rebuilt (and, being pure and trap-free, evaluated unconditionally) outside the match.
-struct ArgumentComparison {
-	lhs: Operand,
-	rhs: Operand,
-	operator: CompareOperator,
+/// An i32 comparison a branch returns that can be had outside the match: one in the branch whose
+/// operands are match arguments or constants (rebuilt there; being pure and trap-free, it can be
+/// evaluated unconditionally), or one of the match's region that the match passes in and the
+/// branch returns as it is, so the two ways of writing it reduce alike.
+enum ArgumentComparison {
+	Built {
+		lhs: Operand,
+		rhs: Operand,
+		operator: CompareOperator,
+	},
+	Passed(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -158,10 +163,19 @@ enum Operand {
 }
 
 impl ArgumentComparison {
-	fn at(branch: &Mutex<Branch>, output_port: u16) -> Option<Self> {
+	/// `arguments` and `region`: the match's, which `region` (the nodes of its region) holds
+	fn at(branch: &Mutex<Branch>, output_port: u16, arguments: &[Link], region: &[Node]) -> Option<Self> {
 		let guard = branch.lock();
 		let nodes = &guard.nodes;
 		let source = identity_source(nodes, guard.results().sources[usize::from(output_port)]);
+		if source.0 == Branch::ARGUMENTS_ID && matches!(nodes[0], Node::BranchArguments(_)) {
+			let port = usize::from(source.1);
+			let passed = identity_source(region, arguments[port]);
+			let Node::IntegerCompareOperation(compare) = &region[usize::try_from(passed.0).unwrap()] else {
+				return None;
+			};
+			return (compare.kind == Type::I32).then_some(Self::Passed(port));
+		}
 		let Node::IntegerCompareOperation(compare) = &nodes[usize::try_from(source.0).unwrap()] else {
 			return None;
 		};
@@ -178,7 +192,7 @@ impl ArgumentComparison {
 			}
 			None
 		};
-		let comparison = Self {
+		let comparison = Self::Built {
 			lhs: operand(compare.lhs)?,
 			rhs: operand(compare.rhs)?,
 			operator: compare.operator,
@@ -188,13 +202,17 @@ impl ArgumentComparison {
 	}
 
 	fn build(&self, nodes: &mut Vec<Node>, arguments: &[Link]) -> Link {
+		let (lhs, rhs, operator) = match *self {
+			Self::Built { lhs, rhs, operator } => (lhs, rhs, operator),
+			Self::Passed(port) => return arguments[port],
+		};
 		let mut place = |operand: Operand| match operand {
 			Operand::Argument(port) => arguments[port],
 			Operand::Constant(value) => Node::add_i32_into(nodes, value),
 		};
-		let lhs = place(self.lhs);
-		let rhs = place(self.rhs);
-		CompareOperation::add_into(nodes, lhs, rhs, Type::I32, self.operator)
+		let lhs = place(lhs);
+		let rhs = place(rhs);
+		CompareOperation::add_into(nodes, lhs, rhs, Type::I32, operator)
 	}
 }
 
@@ -308,5 +326,25 @@ mod tests {
 	fn keeps_non_boolean_constant() {
 		let mut nodes = select(None, Some(2_i32));
 		assert!(!reduce_match_outputs(&mut nodes, &Optimizations::all()));
+	}
+
+	/// `if (argument == 1) compared else 0`, where `compared` is `argument != 2` computed before
+	/// the match and passed in, returned as it is.
+	#[test]
+	fn reduces_a_comparison_passed_in() {
+		let mut nodes = Vec::new();
+		let argument = Node::add_i32_into(&mut nodes, 7_i32);
+		let one = Node::add_i32_into(&mut nodes, 1_i32);
+		let two = Node::add_i32_into(&mut nodes, 2_i32);
+		let compared = CompareOperation::add_into(&mut nodes, argument, two, Type::I32, CompareOperator::NotEqual);
+		let predicate = CompareOperation::add_into(&mut nodes, argument, one, Type::I32, CompareOperator::Equal);
+		let _ = Match::add_if_into(
+			&mut nodes,
+			alloc::vec![compared],
+			predicate,
+			|inner: &mut Vec<Node>, _| alloc::vec![Node::add_i32_into(inner, 0_i32)],
+			|_: &mut Vec<Node>, arguments: u32| alloc::vec![Link(arguments, 0)],
+		);
+		assert!(reduce_match_outputs(&mut nodes, &Optimizations::all()));
 	}
 }
