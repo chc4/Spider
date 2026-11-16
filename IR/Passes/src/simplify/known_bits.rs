@@ -9,25 +9,26 @@
 //! with Tristate Numbers", arXiv 2105.05398; the Linux kernel's tnum_add / tnum_sub / tnum_mul),
 //! on the value `must1` and the mask of unknown bits.
 //!
-//! Facts come from constants, narrow unsigned loads (their high bits are 0), comparisons (0 or
-//! 1), the bit counts, the operations above, constant shifts, unsigned division and remainder by
-//! a constant, and the outputs of a match (the join of what its branches return, each branch
-//! seeing its arguments' facts). Anything else is unknown (loop values, calls, signed division).
+//! The facts are those of the abstract interpreter (`analysis::interpret`) with the known-bits
+//! domain (`analysis::known_bits`). Its transfer of a node is [`operation`], which knows
+//! constants, narrow unsigned loads (their high bits are 0), comparisons (0 or 1), the bit counts,
+//! the operations above, constant shifts, and unsigned division and remainder by a constant. Every
+//! other operation and every call is unknown. The interpreter joins what the branches of a match
+//! return and takes a loop's carried values to a fixpoint.
 //!
 //! The rewrites: an integer operation whose result is fully known is that constant; `x & y` is
 //! `x` when every bit `x` may have is known to be 1 in `y`; `x | y` is `x` when every bit `y` may
 //! have is known to be 1 in `x`; `x ^ y` is `x` when `y` is known 0; a comparison the facts decide
 //! is its result; a two-way match on `b == k` or `b != k` (k 0 or 1) of a value known to be 0 or 1
 //! branches on b itself (the branches swapped for `b == 0`, `b != 1`). A region's pass applies
-//! them to the branches of its matches and the bodies of its loops too, with the facts of their
-//! arguments (a loop's carried values: a fixpoint from the seeds over what the body returns).
+//! them to the branches of its matches and the bodies of its loops too, with the facts their
+//! arguments have in the region.
 
 use alloc::sync::Arc;
 use core::iter;
 
-use hashbrown::HashMap;
 use ir_graph::{
-	Link, Node,
+	Link, Node, Region,
 	operation::{
 		Identity, LoadType,
 		integer::{BinaryOperator, CompareOperation, CompareOperator, Type},
@@ -37,7 +38,13 @@ use ir_graph::{
 };
 use parking_lot::Mutex;
 
-use crate::normalize::identity;
+use crate::{
+	analysis::{
+		interpret::{self, Interpretation, RegionFacts},
+		known_bits::KnownBits,
+	},
+	normalize::identity,
+};
 
 /// The known bits of a 32-bit value: `must0` has a 0 where the bit is known 0, `must1` a 1
 /// where it is known 1.
@@ -175,103 +182,23 @@ fn index(link: Link) -> usize {
 	usize::try_from(link.0).unwrap()
 }
 
-/// Known bits of a region's values, given its arguments' (a match's arguments seen from inside
-/// one of its branches; unknown for a loop body or a function).
-/// The known bits of a region's values, from the bits of its arguments (computed on demand).
-pub struct Facts<'a> {
-	nodes: &'a [Node],
-	arguments: &'a [Bits],
-	memo: HashMap<Link, Bits>,
-	/// per match or loop node: the bits its inner regions' arguments have (a match's arguments,
-	/// a loop's carried fixpoint) and those of its outputs, every port computed at once (one port
-	/// at a time recomputed the inner regions per port and per level: exponential in the nesting)
-	regions: HashMap<u32, (Vec<Bits>, Vec<Bits>)>,
-}
-
-impl<'a> Facts<'a> {
-	/// The facts of `nodes`, a region whose arguments have the bits `arguments` (missing ones
-	/// unknown).
-	#[must_use]
-	pub fn new(nodes: &'a [Node], arguments: &'a [Bits]) -> Self {
-		Self { nodes, arguments, memo: HashMap::new(), regions: HashMap::new() }
-	}
-
-	/// The bits of the inner regions' arguments for the node at `id`: a match's arguments
-	/// (each branch's), a loop's carried values (the fixpoint); None for other nodes.
-	pub fn nested_arguments(&mut self, id: usize) -> Option<Vec<Bits>> {
-		self.region(id).map(|(arguments, _)| arguments.clone())
-	}
-
-	/// A match's or a loop's (inner arguments, outputs), computed once.
-	fn region(&mut self, id: usize) -> Option<&(Vec<Bits>, Vec<Bits>)> {
-		let key = u32::try_from(id).unwrap();
-		if !self.regions.contains_key(&key) {
-			let entry = match &self.nodes[id] {
-				Node::Match(matcher) => {
-					let matcher = matcher.lock();
-					let arguments: Vec<Bits> = matcher.arguments.iter().map(|&argument| self.of(argument)).collect();
-					let mut outputs: Option<Vec<Bits>> = None;
-					for branch in &matcher.branches {
-						let branch = branch.lock();
-						let sources = branch.results().sources.clone();
-						let mut facts = Facts::new(&branch.nodes, &arguments);
-						let bits: Vec<Bits> = sources.iter().map(|&source| facts.of(source)).collect();
-						outputs = Some(match outputs {
-							None => bits,
-							Some(previous) => previous.iter().zip(&bits).map(|(a, b)| a.join(*b)).collect(),
-						});
-					}
-					(arguments, outputs.unwrap_or_default())
-				}
-				Node::Repeat(repeat) => {
-					let repeat = repeat.lock();
-					let seeds: Vec<Bits> = repeat.arguments.iter().map(|&argument| self.of(argument)).collect();
-					carried(&repeat, seeds)
-				}
-				_ => return None,
-			};
-			self.regions.insert(key, entry);
-		}
-		self.regions.get(&key)
-	}
-
-	/// The bits of the value at `link`.
-	pub fn of(&mut self, link: Link) -> Bits {
-		if let Some(&bits) = self.memo.get(&link) {
-			return bits;
-		}
-		// a cycle cannot occur within a region (it is acyclic); the memo only saves work
-		let bits = self.compute(link);
-		self.memo.insert(link, bits);
-		bits
-	}
-
-	fn compute(&mut self, link: Link) -> Bits {
-		match &self.nodes[index(link)] {
-			&Node::I32(value) => Bits::constant(value.cast_unsigned()),
-			Node::Identity(identity) => self.of(identity.sources[usize::from(link.1)]),
-			Node::BranchArguments(_) if link.0 == Branch::ARGUMENTS_ID => {
-				self.arguments.get(usize::from(link.1)).copied().unwrap_or(Bits::TOP)
-			}
-			Node::RepeatArguments(_) if link.0 == Repeat::ARGUMENTS_ID => {
-				self.arguments.get(usize::from(link.1)).copied().unwrap_or(Bits::TOP)
-			}
-			Node::Repeat(_) | Node::Match(_) => {
-				self.region(index(link)).and_then(|(_, outputs)| outputs.get(usize::from(link.1)).copied()).unwrap_or(Bits::TOP)
-			}
-			Node::MemoryLoad(load) if link.1 == 0 => match load.kind {
-				LoadType::I32_U8 => Bits { must0: 0xff, must1: 0 },
-				LoadType::I32_U16 => Bits { must0: 0xffff, must1: 0 },
-				_ => Bits::TOP,
-			},
-			Node::IntegerCompareOperation(_) => Bits { must0: 1, must1: 0 },
-			Node::IntegerUnaryOperation(operation) if operation.kind == Type::I32 => Bits { must0: cover(32), must1: 0 },
-			Node::IntegerBinaryOperation(operation) if operation.kind == Type::I32 => {
-				let (lhs, rhs) = (self.of(operation.lhs), self.of(operation.rhs));
-				binary(operation.operator, lhs, rhs)
-			}
+/// The bits of output `port` of a node that is neither a region nor a pass-through, from the bits
+/// `of` gives the values it uses.
+pub(crate) fn operation(node: &Node, port: u16, mut of: impl FnMut(Link) -> Bits) -> Bits {
+	match node {
+		&Node::I32(value) => Bits::constant(value.cast_unsigned()),
+		Node::MemoryLoad(load) if port == 0 => match load.kind {
+			LoadType::I32_U8 => Bits { must0: 0xff, must1: 0 },
+			LoadType::I32_U16 => Bits { must0: 0xffff, must1: 0 },
 			_ => Bits::TOP,
+		},
+		Node::IntegerCompareOperation(_) => Bits { must0: 1, must1: 0 },
+		Node::IntegerUnaryOperation(operation) if operation.kind == Type::I32 => Bits { must0: cover(32), must1: 0 },
+		Node::IntegerBinaryOperation(operation) if operation.kind == Type::I32 => {
+			let (lhs, rhs) = (of(operation.lhs), of(operation.rhs));
+			binary(operation.operator, lhs, rhs)
 		}
+		_ => Bits::TOP,
 	}
 }
 
@@ -292,22 +219,6 @@ fn boolean_test(compare: &CompareOperation, lhs: Bits, rhs: Bits) -> Option<(Lin
 		_ => return None,
 	};
 	(k <= 1 && bits.must0 & !1 == 0).then_some((value, equal == (k == 0)))
-}
-
-/// A loop's carried values and its results: a fixpoint from the seeds, each round joining what
-/// the body returns (must0 only grows and must1 only shrinks, so it ends within 64 rounds).
-fn carried(repeat: &Repeat, seeds: Vec<Bits>) -> (Vec<Bits>, Vec<Bits>) {
-	let mut carries = seeds;
-	loop {
-		let sources = repeat.results().sources.clone();
-		let mut facts = Facts::new(&repeat.nodes, &carries);
-		let results: Vec<Bits> = sources.iter().map(|&source| facts.of(source)).collect();
-		let next: Vec<Bits> = carries.iter().zip(&results).map(|(carry, result)| carry.join(*result)).collect();
-		if next == carries {
-			return (carries, results);
-		}
-		carries = next;
-	}
 }
 
 /// The known bits of a 32-bit binary operation's result.
@@ -390,8 +301,11 @@ pub struct Simplified {
 ///
 /// A nested region is optimized before the region around it, so the rewrites made in it here
 /// can leave work for its own passes: the regions it reports must be optimized again.
-pub fn simplify(nodes: &mut Vec<Node>) -> Simplified {
-	simplify_with(nodes, &[])
+pub fn simplify(region: &mut Region) -> Simplified {
+	let unknown = vec![Bits::TOP; interpret::argument_count(region.nodes())];
+	let interpretation = interpret::interpret_local(&KnownBits, region, &unknown, &());
+	let facts = interpretation.region(region).expect("the region is interpreted");
+	simplify_with(region.nodes_mut(), facts, &interpretation)
 }
 
 /// Replaces every use of a region argument whose bits are all known with that constant, so the
@@ -401,7 +315,7 @@ fn constant_arguments(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 	let mut changed = false;
 	for (port, bits) in arguments.iter().enumerate() {
 		let Some(value) = bits.value() else { continue };
-		// a branch's arguments and a loop's are both node 0
+		// the arguments of every kind of region are node 0
 		let argument = Link(Branch::ARGUMENTS_ID, u16::try_from(port).unwrap());
 		let mut used = false;
 		for node in nodes.iter() {
@@ -423,78 +337,78 @@ fn constant_arguments(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 	changed
 }
 
-fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> Simplified {
-	let arguments_replaced = constant_arguments(nodes, arguments);
+/// The rewrites of a region whose facts are `facts`, and of the regions nested in it, whose facts
+/// are in `interpretation`. Every fact is read before the first rewrite, since a rewrite appends
+/// nodes the facts do not cover.
+fn simplify_with(nodes: &mut Vec<Node>, facts: &RegionFacts<KnownBits>, interpretation: &Interpretation<KnownBits>) -> Simplified {
+	let ports = 0..u16::try_from(interpret::argument_count(nodes)).unwrap();
+	let arguments: Vec<Bits> = ports.map(|port| *facts.value(Link(Branch::ARGUMENTS_ID, port))).collect();
 	let mut rewrites: Vec<(usize, Rewrite)> = Vec::new();
-	let mut nested: Vec<(usize, Vec<Bits>)> = Vec::new();
+	// the matches and loops whose regions see an argument with known bits
+	let mut nested: Vec<usize> = Vec::new();
 	// two-way matches on `b == k` / `b != k` (k 0 or 1) of a 0/1 value b: the new condition b, and
 	// whether the branches swap
 	let mut conditions: Vec<(usize, Link, bool)> = Vec::new();
-	{
-		let mut facts = Facts::new(nodes, arguments);
-		for id in 0..nodes.len() {
-			let here = Link(u32::try_from(id).unwrap(), 0);
-			match &nodes[id] {
-				Node::IntegerBinaryOperation(operation) if operation.kind == Type::I32 => {
-					let result = facts.of(here);
-					if let Some(value) = result.value() {
-						rewrites.push((id, Rewrite::Constant(value)));
-						continue;
-					}
-					let (lhs, rhs) = (facts.of(operation.lhs), facts.of(operation.rhs));
-					let keep = match operation.operator {
-						// x & y is x when y has a 1 wherever x may
-						BinaryOperator::And if lhs.must0 & !rhs.must1 == 0 => Some(operation.lhs),
-						BinaryOperator::And if rhs.must0 & !lhs.must1 == 0 => Some(operation.rhs),
-						// x | y is x when x has a 1 wherever y may
-						BinaryOperator::Or if rhs.must0 & !lhs.must1 == 0 => Some(operation.lhs),
-						BinaryOperator::Or if lhs.must0 & !rhs.must1 == 0 => Some(operation.rhs),
-						BinaryOperator::ExclusiveOr if rhs.must0 == 0 => Some(operation.lhs),
-						BinaryOperator::ExclusiveOr if lhs.must0 == 0 => Some(operation.rhs),
-						_ => None,
-					};
-					if let Some(kept) = keep {
-						rewrites.push((id, Rewrite::Source(kept)));
-					}
+	for id in 0..nodes.len() {
+		let here = Link(u32::try_from(id).unwrap(), 0);
+		match &nodes[id] {
+			Node::IntegerBinaryOperation(operation) if operation.kind == Type::I32 => {
+				if let Some(value) = facts.value(here).value() {
+					rewrites.push((id, Rewrite::Constant(value)));
+					continue;
 				}
-				Node::IntegerCompareOperation(operation) if operation.kind == Type::I32 => {
-					let (lhs, rhs) = (facts.of(operation.lhs), facts.of(operation.rhs));
-					if let Some(result) = decided(operation.operator, lhs, rhs) {
-						rewrites.push((id, Rewrite::Constant(u32::from(result))));
-					} else if let Some((value, false)) = boolean_test(operation, lhs, rhs) {
-						// b == 1 and b != 0 of a 0/1 value are b
-						rewrites.push((id, Rewrite::Source(value)));
-					}
+				let (lhs, rhs) = (*facts.value(operation.lhs), *facts.value(operation.rhs));
+				let keep = match operation.operator {
+					// x & y is x when y has a 1 wherever x may
+					BinaryOperator::And if lhs.must0 & !rhs.must1 == 0 => Some(operation.lhs),
+					BinaryOperator::And if rhs.must0 & !lhs.must1 == 0 => Some(operation.rhs),
+					// x | y is x when x has a 1 wherever y may
+					BinaryOperator::Or if rhs.must0 & !lhs.must1 == 0 => Some(operation.lhs),
+					BinaryOperator::Or if lhs.must0 & !rhs.must1 == 0 => Some(operation.rhs),
+					BinaryOperator::ExclusiveOr if rhs.must0 == 0 => Some(operation.lhs),
+					BinaryOperator::ExclusiveOr if lhs.must0 == 0 => Some(operation.rhs),
+					_ => None,
+				};
+				if let Some(kept) = keep {
+					rewrites.push((id, Rewrite::Source(kept)));
 				}
-				Node::Match(matcher) => {
-					let matcher = matcher.lock();
-					let arguments: Vec<Bits> = matcher.arguments.iter().map(|&argument| facts.of(argument)).collect();
-					if matcher.branches.len() == 2 {
-						let source = identity_source(nodes, matcher.condition);
-						if let Node::IntegerCompareOperation(compare) = &nodes[index(source)] {
-							let (lhs, rhs) = (facts.of(compare.lhs), facts.of(compare.rhs));
-							if let Some((value, swap)) = boolean_test(compare, lhs, rhs) {
-								conditions.push((id, value, swap));
-							}
+			}
+			Node::IntegerCompareOperation(operation) if operation.kind == Type::I32 => {
+				let (lhs, rhs) = (*facts.value(operation.lhs), *facts.value(operation.rhs));
+				if let Some(result) = decided(operation.operator, lhs, rhs) {
+					rewrites.push((id, Rewrite::Constant(u32::from(result))));
+				} else if let Some((value, false)) = boolean_test(operation, lhs, rhs) {
+					// b == 1 and b != 0 of a 0/1 value are b
+					rewrites.push((id, Rewrite::Source(value)));
+				}
+			}
+			Node::Match(matcher) => {
+				let matcher = matcher.lock();
+				if matcher.branches.len() == 2 {
+					let source = identity_source(nodes, matcher.condition);
+					if let Node::IntegerCompareOperation(compare) = &nodes[index(source)] {
+						let (lhs, rhs) = (*facts.value(compare.lhs), *facts.value(compare.rhs));
+						if let Some((value, swap)) = boolean_test(compare, lhs, rhs) {
+							conditions.push((id, value, swap));
 						}
 					}
-					if arguments.iter().any(|bits| *bits != Bits::TOP) {
-						nested.push((id, arguments));
-					}
 				}
-				Node::Repeat(_) => {
-					let carries = facts.nested_arguments(id).unwrap_or_default();
-					if carries.iter().any(|bits| *bits != Bits::TOP) {
-						nested.push((id, carries));
-					}
+				if matcher.arguments.iter().any(|&argument| *facts.value(argument) != Bits::TOP) {
+					nested.push(id);
 				}
-				_ => {}
 			}
+			Node::Repeat(repeat) => {
+				let body = interpretation.repeat(repeat).expect("a loop's body is interpreted");
+				let carried = u16::try_from(repeat.lock().arguments.len()).unwrap();
+				if (0..carried).any(|port| *body.value(Link(Repeat::ARGUMENTS_ID, port)) != Bits::TOP) {
+					nested.push(id);
+				}
+			}
+			_ => {}
 		}
 	}
-	let mut changed = arguments_replaced;
+	let mut changed = false;
 	for (id, rewrite) in rewrites {
-		// already in the form the rewrite gives (a constant whose node is that constant)
 		let source = match rewrite {
 			Rewrite::Constant(value) => Node::add_i32_into(nodes, value.cast_signed()),
 			Rewrite::Source(link) => identity_source(nodes, link),
@@ -511,14 +425,17 @@ fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> Simplified {
 		}
 		changed = true;
 	}
+	// last, so that it also redirects the uses that the rewrites and conditions above made
+	changed |= constant_arguments(nodes, &arguments);
 	let (mut matches, mut repeats) = (Vec::new(), Vec::new());
-	for (id, arguments) in nested {
+	for id in nested {
 		match &nodes[id] {
 			Node::Match(region) => {
 				let mut changed_here = false;
 				for branch in &region.lock().branches {
+					let facts = interpretation.branch(branch).expect("a branch is interpreted");
 					let mut branch = branch.lock();
-					if simplify_with(&mut branch.nodes, &arguments).changed {
+					if simplify_with(&mut branch.nodes, facts, interpretation).changed {
 						identity::remove(&mut branch.nodes);
 						changed_here = true;
 					}
@@ -529,8 +446,9 @@ fn simplify_with(nodes: &mut Vec<Node>, arguments: &[Bits]) -> Simplified {
 				}
 			}
 			Node::Repeat(region) => {
+				let facts = interpretation.repeat(region).expect("a loop's body is interpreted");
 				let mut repeat = region.lock();
-				if simplify_with(&mut repeat.nodes, &arguments).changed {
+				if simplify_with(&mut repeat.nodes, facts, interpretation).changed {
 					identity::remove(&mut repeat.nodes);
 					drop(repeat);
 					repeats.push(Arc::clone(region));

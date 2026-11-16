@@ -83,7 +83,7 @@ impl Optimizer {
 			&& memory_chain::forward_loads(region.nodes_mut());
 		changed |= optimizations.hoist_loads_from_branches
 			&& memory_chain::hoist_loads_from_branches(region.nodes_mut());
-		let simplified = optimizations.simplify_known_bits.then(|| known_bits::simplify(region.nodes_mut()));
+		let simplified = optimizations.simplify_known_bits.then(|| known_bits::simplify(region));
 		changed |= simplified.as_ref().is_some_and(|simplified| simplified.changed);
 		changed |= optimizations.eliminate_dead_stores
 			&& memory_chain::eliminate_dead_stores(region.nodes_mut());

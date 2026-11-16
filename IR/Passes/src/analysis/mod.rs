@@ -9,3 +9,6 @@ pub use self::{
 
 mod repeat_match_correlation;
 mod successor_finder;
+
+pub mod interpret;
+pub mod known_bits;
