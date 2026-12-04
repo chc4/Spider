@@ -4,6 +4,7 @@ members = [
 	"Conformance",
 	"Fuzzer",
 	"Sources/ControlFlow/*",
+	"Sources/PCode/*",
 	"Sources/TuringMachine/*",
 	"Sources/WebAssembly/*",
 	"IR/*",

@@ -1,0 +1,19 @@
+[package]
+name = "p-code-lifter"
+version = "1.0.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+control-flow-builder.workspace = true
+control-flow-graph.workspace = true
+control-flow-lifter.workspace = true
+ir-graph.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+ir-passes.workspace = true
+ir-pipeline.workspace = true
+parking_lot.workspace = true
