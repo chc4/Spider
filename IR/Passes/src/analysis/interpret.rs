@@ -20,6 +20,9 @@
 //! applies that summary to what the caller knows at the call. Summaries start out pending
 //! and only grow, because each new summary is widened with the previous one. A function is
 //! interpreted again whenever the summary of a function it calls changes, until no summary changes.
+//! A call of a function that waits to be interpreted interprets it first, so a callee is summarized
+//! before the calls to it whatever order the functions come in. Functions that call each other
+//! are the exception: a call of a function being interpreted applies the summary it has so far.
 //! [`interpret_local`] skips all of this: it leaves the nested functions uninterpreted and sends
 //! every call to [`Domain::apply`].
 
@@ -403,35 +406,28 @@ fn run<D: Domain>(
 		.chain(summarized.map(|_| result_count(root)))
 		.map(|results| D::Summary::pending(domain, results))
 		.collect();
-	let mut walker = Walker { domain, regions: HashMap::new(), units, summaries: pending, reads: BTreeSet::new() };
-	let mut dependents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); root_unit + 1];
-	let mut updates = vec![0_u32; root_unit + 1];
-	let mut queue: BTreeSet<usize> = (0..=root_unit).collect();
-	while let Some(unit) = queue.pop_first() {
-		walker.reads.clear();
-		let (results, after) = if unit == root_unit {
-			let mut after = state.clone();
-			(walker.root(root, arguments, &mut after), after)
-		} else {
-			let function = &functions[unit];
-			let guard = function.lock();
-			let arguments = D::Summary::arguments(domain, function, argument_count(&guard.nodes));
-			let mut after = D::Summary::entry_state(domain);
-			(walker.region(function, &guard.nodes, &arguments, &mut after), after)
-		};
-		for &callee in &walker.reads {
-			dependents[callee].insert(unit);
-		}
-		if unit == root_unit && summarized.is_none() {
+	let mut walker = Walker {
+		domain,
+		regions: HashMap::new(),
+		units,
+		summaries: pending,
+		reads: BTreeSet::new(),
+		functions: functions.clone(),
+		dependents: vec![BTreeSet::new(); root_unit + 1],
+		updates: vec![0; root_unit + 1],
+		queue: (0..=root_unit).collect(),
+		active: vec![false; root_unit],
+	};
+	while let Some(unit) = walker.queue.pop_first() {
+		if unit != root_unit {
+			walker.summarize(unit);
 			continue;
 		}
-		let summary = D::Summary::of(domain, results, after);
-		let next = walker.summaries[unit].widen(&summary, updates[unit]);
-		updates[unit] += 1;
-		if walker.summaries[unit] != next {
-			walker.summaries[unit] = next;
-			queue.extend(dependents[unit].iter().copied());
-		}
+		let mut after = state.clone();
+		let results = walker.root(root, arguments, &mut after);
+		let reads = std::mem::take(&mut walker.reads);
+		let summary = summarized.map(|_| D::Summary::of(domain, results, after));
+		walker.update(unit, &reads, summary);
 	}
 
 	let summaries = summarized_functions.iter().map(|function| address(function)).zip(walker.summaries).collect();
@@ -447,9 +443,54 @@ struct Walker<'domain, D: Domain> {
 	summaries: Vec<D::Summary>,
 	/// The units whose summaries the unit being interpreted applied.
 	reads: BTreeSet<usize>,
+	/// The nested functions by unit. The root is not among them: it stays locked for the whole run,
+	/// so a call of it is never interpreted first.
+	functions: Vec<Arc<Mutex<Function>>>,
+	/// The units that applied each unit's summary when they were last interpreted.
+	dependents: Vec<BTreeSet<usize>>,
+	/// How many times each unit's summary has been widened.
+	updates: Vec<u32>,
+	/// The units that wait to be interpreted.
+	queue: BTreeSet<usize>,
+	/// Whether each nested function is being interpreted.
+	active: Vec<bool>,
 }
 
 impl<D: Domain> Walker<'_, D> {
+	/// Interprets a nested function for its summary.
+	fn summarize(&mut self, unit: usize) {
+		self.queue.remove(&unit);
+		self.active[unit] = true;
+		let caller_reads = std::mem::take(&mut self.reads);
+		let function = Arc::clone(&self.functions[unit]);
+		let guard = function.lock();
+		let arguments = D::Summary::arguments(self.domain, &function, argument_count(&guard.nodes));
+		let mut after = D::Summary::entry_state(self.domain);
+		let results = self.region(&function, &guard.nodes, &arguments, &mut after);
+		drop(guard);
+		self.active[unit] = false;
+		let reads = std::mem::replace(&mut self.reads, caller_reads);
+		let summary = D::Summary::of(self.domain, results, after);
+		self.update(unit, &reads, Some(summary));
+	}
+
+	/// Records the summaries a unit applied, and widens its summary with a new one. The units that
+	/// applied the summary wait to be interpreted again if it changes.
+	fn update(&mut self, unit: usize, reads: &BTreeSet<usize>, summary: Option<D::Summary>) {
+		for &callee in reads {
+			self.dependents[callee].insert(unit);
+		}
+		let Some(summary) = summary else {
+			return;
+		};
+		let next = self.summaries[unit].widen(&summary, self.updates[unit]);
+		self.updates[unit] += 1;
+		if self.summaries[unit] != next {
+			self.summaries[unit] = next;
+			self.queue.extend(self.dependents[unit].iter().copied());
+		}
+	}
+
 	fn root(&mut self, region: &Region, arguments: &[D::Value], state: &mut D::State) -> Vec<D::Value> {
 		match region {
 			Region::Function(guard) => self.region(ArcMutexGuard::mutex(guard), &guard.nodes, arguments, state),
@@ -518,6 +559,9 @@ impl<D: Domain> Walker<'_, D> {
 		let unit = self.domain.callee(apply, facts).and_then(|function| self.units.get(&address(&function)).copied());
 		let values = match unit {
 			Some(unit) => {
+				if self.queue.contains(&unit) && self.active.get(unit) == Some(&false) {
+					stacker::maybe_grow(0x1_0000, 0x10_0000, || self.summarize(unit));
+				}
 				self.reads.insert(unit);
 				self.summaries[unit].apply(self.domain, apply, facts, state)
 			}
@@ -594,6 +638,8 @@ mod tests {
 		},
 		region::{Function, Match, Repeat},
 	};
+	use core::sync::atomic::{AtomicU32, Ordering};
+
 	use parking_lot::Mutex;
 
 	use super::{Domain, Interpretation, Lattice, RegionFacts, Summary, interpret, interpret_local, interpret_region};
@@ -802,6 +848,8 @@ mod tests {
 	/// A domain that knows constants, the functions that imports name, and how many writes were done.
 	struct Effects {
 		functions: Vec<(Arc<str>, Arc<Mutex<Function>>)>,
+		/// The writes interpreted in every function and every round.
+		transferred_writes: AtomicU32,
 	}
 
 	impl Effects {
@@ -810,7 +858,7 @@ mod tests {
 			let guard = root.lock();
 			let results = &guard.results().sources;
 			let functions = names.iter().zip(results).map(|(&name, &link)| (name.into(), function_at(&guard.nodes, link))).collect();
-			Self { functions }
+			Self { functions, transferred_writes: AtomicU32::new(0) }
 		}
 
 		fn function(&self, name: &str) -> &Arc<Mutex<Function>> {
@@ -838,6 +886,7 @@ mod tests {
 					vec![self.functions.iter().position(|(name, _)| *name == import.identifier).map_or(Flat::Top, Flat::Function)]
 				}
 				Node::MutableSet(_) => {
+					self.transferred_writes.fetch_add(1, Ordering::Relaxed);
 					state.0 = state.0.saturating_add(1);
 					vec![Flat::Top]
 				}
@@ -880,6 +929,30 @@ mod tests {
 		let caller = interpretation.summary(domain.function("caller")).unwrap();
 		assert_eq!(caller.results, [Flat::Constant(7)]);
 		assert_eq!(caller.writes, Writes(2));
+	}
+
+	#[test]
+	fn a_function_is_interpreted_after_the_functions_it_calls() {
+		let root = Function::create(0, |nodes, _| {
+			let caller = Function::add_into(nodes, 0, |nodes, _| {
+				write(nodes);
+				vec![call(nodes, "middle", Vec::new())]
+			});
+			let middle = Function::add_into(nodes, 0, |nodes, _| {
+				write(nodes);
+				vec![call(nodes, "leaf", Vec::new())]
+			});
+			let leaf = Function::add_into(nodes, 0, |nodes, _| {
+				write(nodes);
+				vec![Node::add_i32_into(nodes, 7)]
+			});
+			vec![caller, middle, leaf]
+		});
+		let domain = Effects::new(&root, &["caller", "middle", "leaf"]);
+		let interpretation = interpret(&domain, &root);
+		let caller = interpretation.summary(domain.function("caller")).unwrap();
+		assert_eq!((caller.results.as_slice(), caller.writes), ([Flat::Constant(7)].as_slice(), Writes(3)));
+		assert_eq!(domain.transferred_writes.load(Ordering::Relaxed), 3, "each function is interpreted once");
 	}
 
 	#[test]
