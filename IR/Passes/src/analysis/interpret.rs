@@ -14,9 +14,10 @@
 //! rewrites of an optimization round append the nodes they create, so a node may use a node with
 //! a higher index.
 //!
-//! Every function nested in the interpreted region is interpreted for unknown arguments. The domain
-//! makes a [`Summary`] of what the function returns and the state it leaves, and each call of the
-//! function applies that summary to what the caller knows at the call. Summaries start out pending
+//! Every function nested in the interpreted region is interpreted for the arguments that its
+//! [`Summary::arguments`] gives. They are unknown unless the domain names them. The domain makes a
+//! [`Summary`] of what the function returns and the state it leaves, and each call of the function
+//! applies that summary to what the caller knows at the call. Summaries start out pending
 //! and only grow, because each new summary is widened with the previous one. A function is
 //! interpreted again whenever the summary of a function it calls changes, until no summary changes.
 //! [`interpret_local`] skips all of this: it leaves the nested functions uninterpreted and sends
@@ -121,10 +122,18 @@ pub trait Domain: Sized {
 	}
 }
 
-/// What interpreting a function tells the calls to it. A function is interpreted for unknown
-/// arguments from [`Summary::entry_state`], and the values it returns and the state it leaves make
-/// its summary. Each call applies the summary to what its caller knows at the call.
+/// What interpreting a function tells the calls to it. A function is interpreted for
+/// [`Summary::arguments`] from [`Summary::entry_state`], and the values it returns and the state it
+/// leaves make its summary. Each call applies the summary to what its caller knows at the call.
 pub trait Summary<D: Domain>: Lattice {
+	/// The values a function is interpreted for. A summary that relates what a function returns to
+	/// its arguments names them here, so that a call can put the caller's values in their place. By
+	/// default every argument is unknown.
+	fn arguments(domain: &D, function: &Arc<Mutex<Function>>, count: usize) -> Vec<D::Value> {
+		let _ = function;
+		vec![domain.top(); count]
+	}
+
 	/// The summary of a function that has not returned yet, as a recursive call sees in the first
 	/// rounds. Such a call is unreachable so far, so the least summary the domain has gives the most
 	/// precise fixpoint, and any sound summary is allowed. `results` is the function's number of
@@ -284,12 +293,12 @@ impl<D: Domain> Interpretation<D> {
 	}
 }
 
-/// Interprets a function and every region in it for unknown arguments, starting from the domain's
-/// summary entry state. The function gets a summary, as the functions nested in it do.
+/// Interprets a function and every region in it for its summary's arguments, starting from the
+/// domain's summary entry state. The function gets a summary, as the functions nested in it do.
 #[must_use]
 pub fn interpret<D: Domain>(domain: &D, function: &Arc<Mutex<Function>>) -> Interpretation<D> {
 	let region = Region::Function(Mutex::lock_arc(function));
-	let arguments = vec![domain.top(); argument_count(region.nodes())];
+	let arguments = D::Summary::arguments(domain, function, argument_count(region.nodes()));
 
 	let functions = nested_functions(&region);
 	run(domain, &region, &arguments, &D::Summary::entry_state(domain), functions, Some(function))
@@ -370,8 +379,8 @@ fn result_count(region: &Region) -> usize {
 /// Interprets `functions` and then `root`, each again whenever a summary it asked for changes.
 /// `functions` are functions nested in `root`, each after the functions nested in it, and a call
 /// of any other function goes to the domain. When `root` is the body of a function interpreted for
-/// unknown arguments from the entry state, `summarized` is that function and the results of `root`
-/// are its summary.
+/// its summary's arguments from the entry state, `summarized` is that function and the results of
+/// `root` are its summary.
 fn run<D: Domain>(
 	domain: &D,
 	root: &Region,
@@ -406,9 +415,9 @@ fn run<D: Domain>(
 		} else {
 			let function = &functions[unit];
 			let guard = function.lock();
-			let unknown = vec![domain.top(); argument_count(&guard.nodes)];
+			let arguments = D::Summary::arguments(domain, function, argument_count(&guard.nodes));
 			let mut after = D::Summary::entry_state(domain);
-			(walker.region(function, &guard.nodes, &unknown, &mut after), after)
+			(walker.region(function, &guard.nodes, &arguments, &mut after), after)
 		};
 		for &callee in &walker.reads {
 			dependents[callee].insert(unit);
@@ -932,6 +941,115 @@ mod tests {
 		let summary = interpretation.summary(domain.function("recursive")).unwrap();
 		assert_eq!(summary.results, [Flat::Constant(1)]);
 		assert_eq!(summary.writes, Writes(u32::MAX));
+	}
+
+	/// A constant, an argument of the function being summarized, a function named by an import, or
+	/// none of them. A function is its position in `Relations::functions`.
+	#[derive(Clone, PartialEq, Eq, Debug)]
+	enum Symbolic {
+		Bottom,
+		Constant(i32),
+		Argument(usize),
+		Function(usize),
+		Top,
+	}
+
+	impl Lattice for Symbolic {
+		fn join(&self, other: &Self) -> Self {
+			match (self, other) {
+				(Self::Bottom, value) | (value, Self::Bottom) => value.clone(),
+				(value, other) if value == other => value.clone(),
+				_ => Self::Top,
+			}
+		}
+	}
+
+	/// What a function returns in terms of its arguments.
+	#[derive(Clone, PartialEq, Debug)]
+	struct Returns(Vec<Symbolic>);
+
+	impl Lattice for Returns {
+		fn join(&self, other: &Self) -> Self {
+			Self(self.0.join(&other.0))
+		}
+	}
+
+	/// A call puts the caller's values in place of the arguments its callee returns.
+	impl Summary<Relations> for Returns {
+		fn arguments(_: &Relations, _: &Arc<Mutex<Function>>, count: usize) -> Vec<Symbolic> {
+			(0..count).map(Symbolic::Argument).collect()
+		}
+
+		fn pending(_: &Relations, results: usize) -> Self {
+			Self(vec![Symbolic::Bottom; results])
+		}
+
+		fn entry_state(_: &Relations) {}
+
+		fn of(_: &Relations, results: Vec<Symbolic>, (): ()) -> Self {
+			Self(results)
+		}
+
+		fn apply(&self, _: &Relations, apply: &Apply, operands: &RegionFacts<Relations>, (): &mut ()) -> Vec<Symbolic> {
+			let substitute = |value: &Symbolic| match *value {
+				Symbolic::Argument(index) => operands.value(apply.arguments[index]).clone(),
+				_ => value.clone(),
+			};
+			self.0.iter().map(substitute).collect()
+		}
+	}
+
+	/// A domain that knows constants, arguments and the functions that imports name.
+	struct Relations {
+		functions: Vec<(Arc<str>, Arc<Mutex<Function>>)>,
+	}
+
+	impl Domain for Relations {
+		type Value = Symbolic;
+		type State = ();
+		type Summary = Returns;
+
+		fn top(&self) -> Symbolic {
+			Symbolic::Top
+		}
+
+		fn top_state(&self) {}
+
+		fn transfer(&self, node: &Node, _: &RegionFacts<Self>, (): &mut ()) -> Vec<Symbolic> {
+			match node {
+				&Node::I32(value) => vec![Symbolic::Constant(value)],
+				Node::Import(import) => {
+					vec![self.functions.iter().position(|(name, _)| *name == import.identifier).map_or(Symbolic::Top, Symbolic::Function)]
+				}
+				_ => vec![Symbolic::Top; usize::from(node.result_count())],
+			}
+		}
+
+		fn callee(&self, apply: &Apply, operands: &RegionFacts<Self>) -> Option<Arc<Mutex<Function>>> {
+			let &Symbolic::Function(callee) = operands.value(apply.function) else { return None };
+			Some(Arc::clone(&self.functions[callee].1))
+		}
+	}
+
+	#[test]
+	fn a_summary_of_named_arguments_gives_a_call_the_caller_values() {
+		let root = Function::create(0, |nodes, _| {
+			let second = Function::add_into(nodes, 2, |_, arguments| vec![Link(arguments, 1)]);
+			let caller = Function::add_into(nodes, 0, |nodes, _| {
+				let three = Node::add_i32_into(nodes, 3);
+				let four = Node::add_i32_into(nodes, 4);
+				vec![call(nodes, "second", vec![three, four])]
+			});
+			vec![second, caller]
+		});
+		let guard = root.lock();
+		let names = ["second", "caller"].iter().zip(&guard.results().sources);
+		let functions = names.map(|(&name, &link)| (name.into(), function_at(&guard.nodes, link))).collect();
+		drop(guard);
+		let domain = Relations { functions };
+		let interpretation = interpret(&domain, &root);
+		assert_eq!(interpretation.summary(&domain.functions[0].1).unwrap().0, [Symbolic::Argument(1)]);
+		assert_eq!(interpretation.summary(&domain.functions[1].1).unwrap().0, [Symbolic::Constant(4)]);
 	}
 
 	#[test]
