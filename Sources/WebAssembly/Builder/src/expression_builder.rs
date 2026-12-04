@@ -1,12 +1,13 @@
 use wasmparser::{BlockType, BrTable, FuncType, Ieee32, Ieee64, MemArg, Operator, OperatorsReader};
 
+use control_flow_builder::CodeBuilder;
 use control_flow_graph::{
 	ControlFlowGraph,
 	instruction::{ExtendType, LoadType, Location, StoreType, integer, number},
 };
 
 use super::{
-	code_builder::CodeBuilder,
+	levels,
 	stack_builder::{Jump, LOCAL_BASE, Level, SHARED_LOCAL, StackBuilder},
 	types::Types,
 };
@@ -124,7 +125,7 @@ impl ExpressionBuilder {
 		let top = self.stack_builder.get_top();
 		let level = self.stack_builder.pull_level();
 
-		self.code_builder.handle_level(level, top);
+		levels::handle_level(&mut self.code_builder, level, top);
 	}
 
 	fn handle_br(&mut self, relative_depth: u32) {
@@ -255,15 +256,14 @@ impl ExpressionBuilder {
 		let memory = memory.try_into().unwrap();
 		let destination = self.stack_builder.push_local();
 
-		self.code_builder.add_paged_memory_size(destination, memory);
+		levels::add_paged_memory_size(&mut self.code_builder, destination, memory);
 	}
 
 	fn handle_memory_grow(&mut self, memory: u32) {
 		let memory = memory.try_into().unwrap();
 		let (destination, size) = self.stack_builder.load_unary_operation();
 
-		self.code_builder
-			.add_paged_memory_grow(destination, memory, size);
+		levels::add_paged_memory_grow(&mut self.code_builder, destination, memory, size);
 	}
 
 	fn handle_i32_const(&mut self, data: i32) {

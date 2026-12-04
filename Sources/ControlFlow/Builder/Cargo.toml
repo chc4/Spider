@@ -1,0 +1,11 @@
+[package]
+name = "control-flow-builder"
+version = "1.0.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+control-flow-graph.workspace = true
+list.workspace = true

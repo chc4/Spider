@@ -1,6 +1,12 @@
+//! Appends instructions and basic blocks to a control flow graph under construction.
+
 #![expect(
 	clippy::too_many_arguments,
 	reason = "CFG instruction constructors mirror their struct fields"
+)]
+#![expect(
+	missing_docs,
+	reason = "each undocumented method appends the one instruction it names"
 )]
 
 use core::{iter, mem};
@@ -14,7 +20,7 @@ use control_flow_graph::{
 		I32Constant, I64Constant, Instruction, IntegerBinaryOperation, IntegerCompareOperation,
 		IntegerConvertToNumber, IntegerExtend, IntegerNarrow, IntegerTransmuteToNumber,
 		IntegerUnaryOperation, IntegerWiden, LoadType, LocalBranch, LocalSet, Location, MemoryCopy,
-		MemoryFill, MemoryGrow, MemoryInit, MemoryLoad, MemorySize, MemoryStore,
+		MemoryFill, MemoryGrow, MemoryInit, MemoryLoad, MemorySize, MemoryStore, Name,
 		NumberBinaryOperation, NumberCompareOperation, NumberNarrow, NumberTransmuteToInteger,
 		NumberTruncateToInteger, NumberUnaryOperation, NumberWiden, RefFunction, RefIsNull,
 		RefNull, StoreType, TableCopy, TableFill, TableGet, TableGrow, TableInit, TableSet,
@@ -22,7 +28,8 @@ use control_flow_graph::{
 	},
 };
 
-use super::stack_builder::{Jump, Level, SHARED_LOCAL};
+/// The register the builder's compound instructions keep their intermediate values in.
+pub const SCRATCH: u16 = Name::D as u16;
 
 fn fill_predecessors(basic_blocks: &mut [BasicBlock]) {
 	for predecessor_usize in 0..basic_blocks.len() {
@@ -39,12 +46,15 @@ fn fill_predecessors(basic_blocks: &mut [BasicBlock]) {
 	}
 }
 
+/// A graph under construction. Instructions append to the open block, which the next added basic
+/// block closes.
 pub struct CodeBuilder {
 	instructions: Vec<Instruction>,
 	basic_blocks: Vec<BasicBlock>,
 }
 
 impl CodeBuilder {
+	/// A builder with no instructions or blocks.
 	pub const fn new() -> Self {
 		Self {
 			instructions: Vec::new(),
@@ -52,11 +62,14 @@ impl CodeBuilder {
 		}
 	}
 
+	/// Drops every instruction and block.
 	pub fn clear(&mut self) {
 		self.instructions.clear();
 		self.basic_blocks.clear();
 	}
 
+	/// Fills in the predecessors of the blocks built, then swaps the built blocks and
+	/// instructions with those of `graph`.
 	pub fn swap_contents(&mut self, graph: &mut ControlFlowGraph) {
 		let ControlFlowGraph {
 			instructions,
@@ -69,6 +82,13 @@ impl CodeBuilder {
 		mem::swap(&mut self.basic_blocks, basic_blocks);
 	}
 
+	/// The identifier the next basic block takes.
+	pub fn next_block(&self) -> u16 {
+		self.basic_blocks.len().try_into().unwrap()
+	}
+
+	/// Closes the open block and returns its identifier. Each of its `successors` edges goes to
+	/// the next block until [`Self::set_jump_destination`] moves it.
 	pub fn add_basic_block(&mut self, successors: usize) -> u16 {
 		let basic_blocks = self.basic_blocks.len().try_into().unwrap();
 		let instructions = self.instructions.len().try_into().unwrap();
@@ -93,6 +113,8 @@ impl CodeBuilder {
 		self.instructions.push(local_set);
 	}
 
+	/// Copies the `count` registers starting at `source` to those starting at `destination`.
+	/// The ranges may overlap.
 	pub fn add_locals_set(&mut self, destination: u16, source: u16, count: u16) {
 		if destination <= source {
 			for offset in 0..count {
@@ -105,6 +127,7 @@ impl CodeBuilder {
 		}
 	}
 
+	/// Closes the open block with a branch to the successor `source` indexes.
 	pub fn add_local_branch(&mut self, source: u16, successors: usize) -> u16 {
 		let instruction = Instruction::LocalBranch(LocalBranch { source });
 
@@ -113,6 +136,8 @@ impl CodeBuilder {
 		self.add_basic_block(successors)
 	}
 
+	/// Runs the code `on_false` adds when `condition` is zero, and the code `on_true` adds
+	/// otherwise.
 	pub fn add_if<F, T>(&mut self, condition: u16, on_false: F, on_true: T)
 	where
 		F: FnOnce(&mut Self),
@@ -133,31 +158,15 @@ impl CodeBuilder {
 		self.set_jump_destination(false_id, 0, true_id + 1);
 	}
 
+	/// Copies `on_true` to `destination` when `condition` is nonzero, and `on_false` otherwise.
 	pub fn add_select(&mut self, destination: u16, condition: u16, on_false: u16, on_true: u16) {
-		self.add_i32_compare_constant(
-			SHARED_LOCAL,
-			condition,
-			0,
-			integer::CompareOperator::NotEqual,
-		);
+		self.add_i32_compare_constant(SCRATCH, condition, 0, integer::CompareOperator::NotEqual);
 
 		self.add_if(
-			SHARED_LOCAL,
+			SCRATCH,
 			|this| this.add_local_set(destination, on_false),
 			|this| this.add_local_set(destination, on_true),
 		);
-	}
-
-	pub fn try_add_stack_adjustment(&mut self, base: u16, top: u16, count: u16) -> bool {
-		let source = top.wrapping_sub(count);
-
-		if count == 0 || base == source || top == u16::MAX {
-			return false;
-		}
-
-		self.add_locals_set(base, source, count);
-
-		true
 	}
 
 	pub fn add_i32_constant(&mut self, destination: u16, data: i32) {
@@ -184,10 +193,18 @@ impl CodeBuilder {
 		self.instructions.push(instruction);
 	}
 
+	/// Closes the open block with a trap. The block keeps one edge to the next block.
 	pub fn add_unreachable(&mut self) -> u16 {
 		self.instructions.push(Instruction::Unreachable);
 
 		self.add_basic_block(1)
+	}
+
+	/// Closes the open block with a trap. The block has no successors.
+	pub fn add_trap(&mut self) -> u16 {
+		self.instructions.push(Instruction::Unreachable);
+
+		self.add_basic_block(0)
 	}
 
 	pub fn add_call(
@@ -286,6 +303,7 @@ impl CodeBuilder {
 		self.instructions.push(instruction);
 	}
 
+	/// Compares `lhs` with the constant `rhs`.
 	pub fn add_i32_compare_constant(
 		&mut self,
 		destination: u16,
@@ -293,14 +311,8 @@ impl CodeBuilder {
 		rhs: i32,
 		operator: integer::CompareOperator,
 	) {
-		self.add_i32_constant(SHARED_LOCAL, rhs);
-		self.add_integer_compare_operation(
-			destination,
-			lhs,
-			SHARED_LOCAL,
-			integer::Type::I32,
-			operator,
-		);
+		self.add_i32_constant(SCRATCH, rhs);
+		self.add_integer_compare_operation(destination, lhs, SCRATCH, integer::Type::I32, operator);
 	}
 
 	pub fn add_integer_narrow(&mut self, destination: u16, source: u16) {
@@ -563,6 +575,7 @@ impl CodeBuilder {
 		self.instructions.push(instruction);
 	}
 
+	/// Adds the constant `offset` to `destination`.
 	pub fn apply_memory_offset(&mut self, destination: u16, offset: u64) {
 		if offset == 0 {
 			return;
@@ -571,11 +584,11 @@ impl CodeBuilder {
 		let raw_offset = u32::try_from(offset).unwrap();
 		let signed_offset = i32::from_ne_bytes(raw_offset.to_ne_bytes());
 
-		self.add_i32_constant(SHARED_LOCAL, signed_offset);
+		self.add_i32_constant(SCRATCH, signed_offset);
 		self.add_integer_binary_operation(
 			destination,
 			destination,
-			SHARED_LOCAL,
+			SCRATCH,
 			integer::Type::I32,
 			integer::BinaryOperator::Add,
 		);
@@ -601,29 +614,7 @@ impl CodeBuilder {
 		self.instructions.push(instruction);
 	}
 
-	fn convert_pages_to_bytes(&mut self, destination: u16, source: u16) {
-		self.add_i32_constant(SHARED_LOCAL, MemorySize::PAGE_SIZE.try_into().unwrap());
-		self.add_integer_binary_operation(
-			destination,
-			source,
-			SHARED_LOCAL,
-			integer::Type::I32,
-			integer::BinaryOperator::Multiply,
-		);
-	}
-
-	fn convert_bytes_to_pages(&mut self, destination: u16, source: u16) {
-		self.add_i32_constant(SHARED_LOCAL, MemorySize::PAGE_SIZE.try_into().unwrap());
-		self.add_integer_binary_operation(
-			destination,
-			source,
-			SHARED_LOCAL,
-			integer::Type::I32,
-			integer::BinaryOperator::Divide { is_signed: false },
-		);
-	}
-
-	fn add_memory_size(&mut self, destination: u16, memory: u16) {
+	pub fn add_memory_size(&mut self, destination: u16, memory: u16) {
 		let instruction = Instruction::MemorySize(MemorySize {
 			destination,
 			memory,
@@ -632,12 +623,7 @@ impl CodeBuilder {
 		self.instructions.push(instruction);
 	}
 
-	pub fn add_paged_memory_size(&mut self, destination: u16, memory: u16) {
-		self.add_memory_size(destination, memory);
-		self.convert_bytes_to_pages(destination, destination);
-	}
-
-	fn add_memory_grow(&mut self, destination: u16, memory: u16, size: u16) {
+	pub fn add_memory_grow(&mut self, destination: u16, memory: u16, size: u16) {
 		let instruction = Instruction::MemoryGrow(MemoryGrow {
 			destination,
 			memory,
@@ -645,43 +631,6 @@ impl CodeBuilder {
 		});
 
 		self.instructions.push(instruction);
-	}
-
-	fn add_sized_memory_grow(&mut self, destination: u16, memory: u16, size: u16) {
-		self.convert_pages_to_bytes(SHARED_LOCAL, size);
-
-		self.add_memory_grow(destination, memory, SHARED_LOCAL);
-		self.add_i32_compare_constant(
-			SHARED_LOCAL,
-			destination,
-			-1,
-			integer::CompareOperator::Equal,
-		);
-
-		self.add_if(
-			SHARED_LOCAL,
-			|this| {
-				this.convert_bytes_to_pages(destination, destination);
-			},
-			|_| {},
-		);
-	}
-
-	pub fn add_paged_memory_grow(&mut self, destination: u16, memory: u16, size: u16) {
-		let page_limit = MemorySize::PAGE_LIMIT.try_into().unwrap();
-
-		self.add_i32_compare_constant(
-			SHARED_LOCAL,
-			size,
-			page_limit,
-			integer::CompareOperator::LessThanEqual { is_signed: false },
-		);
-
-		self.add_if(
-			SHARED_LOCAL,
-			|this| this.add_i32_constant(destination, -1),
-			|this| this.add_sized_memory_grow(destination, memory, size),
-		);
 	}
 
 	pub fn add_memory_fill(&mut self, destination: Location, byte: u16, size: u16) {
@@ -720,65 +669,11 @@ impl CodeBuilder {
 		self.instructions.push(instruction);
 	}
 
+	/// Points the edge `branch` of the block `source` at `destination`.
 	pub fn set_jump_destination(&mut self, source: u16, branch: u16, destination: u16) {
 		let source_index = usize::from(source);
 		let branch_index = usize::from(branch);
 
 		self.basic_blocks[source_index].successors[branch_index] = destination;
-	}
-
-	fn set_jump_destinations(&mut self, destination: u16, jumps: &[Jump]) {
-		for &Jump { source, branch, .. } in jumps {
-			self.set_jump_destination(source, branch, destination);
-		}
-	}
-
-	fn add_jump_adjustments(&mut self, base: u16, parameters: u16, jumps: &mut [Jump]) {
-		for Jump {
-			stack,
-			source,
-			branch,
-		} in jumps
-		{
-			if !self.try_add_stack_adjustment(base, *stack, parameters) {
-				continue;
-			}
-
-			let new_destination = self.add_basic_block(1);
-
-			self.set_jump_destination(*source, *branch, new_destination);
-
-			*source = new_destination;
-			*branch = 0;
-		}
-	}
-
-	pub fn handle_level(&mut self, level: Level, top: u16) {
-		let Level {
-			parameters,
-			results,
-			base,
-			destination,
-			mut jumps,
-		} = level;
-
-		self.try_add_stack_adjustment(base, top, results);
-
-		let fallthrough_exit = self.add_basic_block(1);
-
-		if let Some(target) = destination {
-			self.add_jump_adjustments(base, parameters, &mut jumps);
-			self.set_jump_destinations(target, &jumps);
-		} else {
-			self.add_jump_adjustments(base, results, &mut jumps);
-
-			let next_destination = self.basic_blocks.len().try_into().unwrap();
-
-			self.set_jump_destinations(next_destination, &jumps);
-		}
-
-		let next_block = self.basic_blocks.len().try_into().unwrap();
-
-		self.set_jump_destination(fallthrough_exit, 0, next_block);
 	}
 }

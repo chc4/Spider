@@ -86,6 +86,7 @@ pub struct ModuleLifter {
 	function_lifter: FunctionLifter,
 	entities: Entities,
 	graph_builder: GraphBuilder,
+	defined: Vec<Arc<Mutex<Function>>>,
 }
 
 impl ModuleLifter {
@@ -96,7 +97,14 @@ impl ModuleLifter {
 			function_lifter: FunctionLifter::new(),
 			entities: Entities::new(),
 			graph_builder: GraphBuilder::new(),
+			defined: Vec::new(),
 		}
+	}
+
+	/// The regions of the functions the last run defined, in their order.
+	#[must_use]
+	pub fn functions(&self) -> &[Arc<Mutex<Function>>] {
+		&self.defined
 	}
 
 	fn create_import(&mut self, nodes: &mut Vec<Node>, import: &ImportPlan) {
@@ -207,10 +215,14 @@ impl ModuleLifter {
 	fn install_functions(&mut self, nodes: &mut Vec<Node>, bodies: &mut dyn FunctionBodies) {
 		let import_count = self.entities.functions.len() - bodies.count();
 
+		self.defined.clear();
+
 		for index in 0..bodies.count() {
-			let function =
+			let (function, region) =
 				self.function_lifter
 					.build_function(nodes, bodies, index, &self.entities);
+
+			self.defined.push(region);
 			let slot = self.entities.functions[import_count + index];
 
 			self.entities.functions[import_count + index] =

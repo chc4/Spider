@@ -25,6 +25,7 @@ luau-builder = { path = "Targets/Luau/Builder" }
 luau-foreign = { path = "Targets/Luau/Foreign" }
 luau-lower = { path = "Targets/Luau/Lower" }
 luau-printer = { path = "Targets/Luau/Printer" }
+control-flow-builder = { path = "Sources/ControlFlow/Builder" }
 control-flow-graph = { path = "Sources/ControlFlow/Graph" }
 control-flow-lifter = { path = "Sources/ControlFlow/Lifter" }
 control-flow-liveness = { path = "Sources/ControlFlow/Liveness" }

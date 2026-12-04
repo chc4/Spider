@@ -1,5 +1,8 @@
 use core::iter;
 
+use alloc::sync::Arc;
+use parking_lot::Mutex;
+
 use control_flow_graph::{
 	ControlFlowGraph,
 	instruction::{Reference, ReferenceType},
@@ -103,7 +106,7 @@ impl FunctionLifter {
 		argument_count: u16,
 		result_count: u16,
 		entities: &Entities,
-	) -> Link {
+	) -> (Link, Arc<Mutex<Function>>) {
 		references::track(&mut self.dependencies, &self.graph.instructions);
 
 		let captures = entities.get_dependencies(&self.dependencies);
@@ -136,9 +139,13 @@ impl FunctionLifter {
 				.run(inner_nodes, &self.graph, &self.locals, &header)
 		});
 
+		let Node::Function(region) = &nodes[usize::try_from(function.0).unwrap()] else {
+			unreachable!()
+		};
+		let region = Arc::clone(region);
 		let closure = iter::once(function).chain(captures).collect();
 
-		Aggregate::add_into(nodes, closure)
+		(Aggregate::add_into(nodes, closure), region)
 	}
 
 	pub fn build_function(
@@ -147,7 +154,7 @@ impl FunctionLifter {
 		bodies: &mut dyn FunctionBodies,
 		index: usize,
 		entities: &Entities,
-	) -> Link {
+	) -> (Link, Arc<Mutex<Function>>) {
 		let arity = bodies.build(index, &mut self.graph, &mut self.local_kinds);
 
 		self.structure();
@@ -163,6 +170,6 @@ impl FunctionLifter {
 		self.graph = graph;
 		self.local_kinds.clear();
 
-		self.build_data_flow(nodes, 0, 0, entities)
+		self.build_data_flow(nodes, 0, 0, entities).0
 	}
 }

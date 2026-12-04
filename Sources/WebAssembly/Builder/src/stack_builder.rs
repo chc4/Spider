@@ -1,11 +1,12 @@
 use list::resizable::Resizable;
 use wasmparser::{BlockType, FuncType};
 
+use control_flow_builder::SCRATCH;
 use control_flow_graph::instruction::Name;
 
 use super::types::Types;
 
-pub const SHARED_LOCAL: u16 = Name::D as u16;
+pub const SHARED_LOCAL: u16 = SCRATCH;
 pub const LOCAL_BASE: u16 = Name::COUNT;
 
 pub struct Jump {
