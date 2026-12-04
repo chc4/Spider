@@ -7,7 +7,7 @@ use core::{iter, mem};
 
 use list::resizable::Resizable;
 
-use web_assembly_graph::{
+use control_flow_graph::{
 	BasicBlock, ControlFlowGraph,
 	instruction::{
 		Call, DataDrop, ElementsDrop, ExtendType, F32Constant, F64Constant, GlobalGet, GlobalSet,
@@ -190,7 +190,13 @@ impl CodeBuilder {
 		self.add_basic_block(1)
 	}
 
-	pub fn add_call(&mut self, destinations: (u16, u16), sources: (u16, u16), function: u16, resources: u64) {
+	pub fn add_call(
+		&mut self,
+		destinations: (u16, u16),
+		sources: (u16, u16),
+		function: u16,
+		resources: u64,
+	) {
 		let instruction = Instruction::Call(Call {
 			destinations,
 			sources,

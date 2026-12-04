@@ -1,0 +1,16 @@
+[package]
+name = "control-flow-lifter"
+version = "1.0.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+control-flow-graph.workspace = true
+control-flow-liveness.workspace = true
+control-flow-structurer.workspace = true
+ir-graph.workspace = true
+list.workspace = true
+parking_lot.workspace = true
+stacker.workspace = true

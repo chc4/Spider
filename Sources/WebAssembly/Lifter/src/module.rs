@@ -1,143 +1,146 @@
 use alloc::sync::Arc;
 
 use wasmparser::{
-	ElementItems, ExternalKind, FunctionBody, Imports, Parser, Payload, SectionLimited, TableInit,
-	TypeRef,
+	ConstExpr, ElementItems, ExternalKind, FunctionBody, Imports, Operator, Parser, Payload,
+	SectionLimited, TableInit, TypeRef,
 };
 
+use control_flow_graph::instruction::MemorySize;
+use control_flow_lifter::{
+	ConstantExpression, DataModePlan, DataPlan, ElementItemPlan, ElementKindPlan, ElementPlan,
+	EnvironmentPlan, ExportKind, ExportPlan, ImportKind, ImportPlan, MemoryPlan, TablePlan,
+};
 use web_assembly_builder::Types;
-use web_assembly_graph::instruction::MemorySize;
 
-use super::{
-	constant_expression::ConstantExpression,
-	environment::{
-		DataModePlan, DataPlan, ElementItemPlan, ElementKindPlan, ElementPlan, EnvironmentPlan,
-		ExportKind, ExportPlan, ImportKind, ImportPlan, MemoryPlan, TablePlan,
-	},
-};
+#[expect(
+	clippy::wildcard_enum_match_arm,
+	reason = "catch-all for operators invalid in constant expressions"
+)]
+fn constant_expression(expression: &ConstExpr<'_>) -> ConstantExpression {
+	let mut reader = expression.get_operators_reader();
 
-impl ImportKind {
-	fn build(kind: TypeRef, types: &mut Types) -> Self {
-		match kind {
-			TypeRef::Func(type_index) => {
-				types.add_function(type_index);
-
-				Self::Function
-			}
-			TypeRef::Table(_) => Self::Table,
-			TypeRef::Memory(_) => Self::Memory,
-			TypeRef::Global(_) => Self::Global,
-			TypeRef::Tag(_) => unimplemented!("`Tag` imports"),
-			TypeRef::FuncExact(_) => unimplemented!("`FuncExact` imports"),
-		}
+	match reader.read().unwrap() {
+		Operator::GlobalGet { global_index } => ConstantExpression::GlobalGet(global_index),
+		Operator::I32Const { value } => ConstantExpression::I32(value),
+		Operator::I64Const { value } => ConstantExpression::I64(value),
+		Operator::F32Const { value } => ConstantExpression::F32(value.into()),
+		Operator::F64Const { value } => ConstantExpression::F64(value.into()),
+		Operator::RefNull { .. } => ConstantExpression::RefNull,
+		Operator::RefFunc { function_index } => ConstantExpression::RefFunction(function_index),
+		operator => unimplemented!("{operator:?}"),
 	}
 }
 
-impl ImportPlan {
-	fn build(import: wasmparser::Import<'_>, types: &mut Types) -> Self {
-		Self {
-			namespace: Arc::<str>::from(import.module),
-			identifier: Arc::<str>::from(import.name),
-			kind: ImportKind::build(import.ty, types),
-		}
-	}
+fn import_kind(kind: TypeRef, types: &mut Types) -> ImportKind {
+	match kind {
+		TypeRef::Func(type_index) => {
+			types.add_function(type_index);
 
-	fn build_all(section: SectionLimited<'_, Imports<'_>>, types: &mut Types) -> Vec<Self> {
-		section
-			.into_iter()
-			.map(Result::unwrap)
-			.map(|group| match group {
-				Imports::Single(_, import) => Self::build(import, types),
-				Imports::Compact1 { .. } => unimplemented!("`Compact1` imports"),
-				Imports::Compact2 { .. } => unimplemented!("`Compact2` imports"),
-			})
-			.collect()
+			ImportKind::Function
+		}
+		TypeRef::Table(_) => ImportKind::Table,
+		TypeRef::Memory(_) => ImportKind::Memory,
+		TypeRef::Global(_) => ImportKind::Global,
+		TypeRef::Tag(_) => unimplemented!("`Tag` imports"),
+		TypeRef::FuncExact(_) => unimplemented!("`FuncExact` imports"),
 	}
 }
 
-impl TablePlan {
-	fn build(table: &wasmparser::Table<'_>) -> Self {
-		let initializer = match &table.init {
-			TableInit::RefNull => None,
-			TableInit::Expr(expression) => Some(ConstantExpression::parse(expression)),
-		};
-
-		Self {
-			minimum: table.ty.initial.try_into().unwrap(),
-			maximum: table
-				.ty
-				.maximum
-				.map_or(u32::MAX, |maximum| maximum.try_into().unwrap()),
-			initializer,
-		}
-	}
-
-	fn build_all(section: SectionLimited<'_, wasmparser::Table<'_>>) -> Vec<Self> {
-		section
-			.into_iter()
-			.map(Result::unwrap)
-			.map(|table| Self::build(&table))
-			.collect()
+fn import(import: wasmparser::Import<'_>, types: &mut Types) -> ImportPlan {
+	ImportPlan {
+		namespace: Arc::<str>::from(import.module),
+		identifier: Arc::<str>::from(import.name),
+		kind: import_kind(import.ty, types),
 	}
 }
 
-impl MemoryPlan {
-	fn build(memory: wasmparser::MemoryType) -> Self {
-		let page = u32::try_from(MemorySize::PAGE_SIZE).unwrap();
-
-		Self {
-			minimum: u32::try_from(memory.initial).unwrap().saturating_mul(page),
-			maximum: memory.maximum.map_or(u32::MAX, |maximum| {
-				u32::try_from(maximum).unwrap().saturating_mul(page)
-			}),
-		}
-	}
-
-	fn build_all(section: SectionLimited<'_, wasmparser::MemoryType>) -> Vec<Self> {
-		section
-			.into_iter()
-			.map(Result::unwrap)
-			.map(Self::build)
-			.collect()
-	}
-}
-
-fn build_globals(section: SectionLimited<'_, wasmparser::Global<'_>>) -> Vec<ConstantExpression> {
+fn imports(section: SectionLimited<'_, Imports<'_>>, types: &mut Types) -> Vec<ImportPlan> {
 	section
 		.into_iter()
 		.map(Result::unwrap)
-		.map(|global| ConstantExpression::parse(&global.init_expr))
+		.map(|group| match group {
+			Imports::Single(_, single) => import(single, types),
+			Imports::Compact1 { .. } => unimplemented!("`Compact1` imports"),
+			Imports::Compact2 { .. } => unimplemented!("`Compact2` imports"),
+		})
 		.collect()
 }
 
-impl ExportKind {
-	fn build(kind: ExternalKind) -> Self {
-		match kind {
-			ExternalKind::Func => Self::Function,
-			ExternalKind::Table => Self::Table,
-			ExternalKind::Memory => Self::Memory,
-			ExternalKind::Global => Self::Global,
-			ExternalKind::Tag => unimplemented!("`Tag`"),
-			ExternalKind::FuncExact => unimplemented!("`FuncExact`"),
-		}
+fn table(table: &wasmparser::Table<'_>) -> TablePlan {
+	let initializer = match &table.init {
+		TableInit::RefNull => None,
+		TableInit::Expr(expression) => Some(constant_expression(expression)),
+	};
+
+	TablePlan {
+		minimum: table.ty.initial.try_into().unwrap(),
+		maximum: table
+			.ty
+			.maximum
+			.map_or(u32::MAX, |maximum| maximum.try_into().unwrap()),
+		initializer,
 	}
 }
 
-impl ExportPlan {
-	fn build_all(section: SectionLimited<'_, wasmparser::Export<'_>>) -> Vec<Self> {
-		section
-			.into_iter()
-			.map(Result::unwrap)
-			.map(|export| Self {
-				identifier: Arc::<str>::from(export.name),
-				kind: ExportKind::build(export.kind),
-				index: export.index,
-			})
-			.collect()
+fn tables(section: SectionLimited<'_, wasmparser::Table<'_>>) -> Vec<TablePlan> {
+	section
+		.into_iter()
+		.map(Result::unwrap)
+		.map(|entry| table(&entry))
+		.collect()
+}
+
+fn memory(memory: wasmparser::MemoryType) -> MemoryPlan {
+	let page = u32::try_from(MemorySize::PAGE_SIZE).unwrap();
+
+	MemoryPlan {
+		minimum: u32::try_from(memory.initial).unwrap().saturating_mul(page),
+		maximum: memory.maximum.map_or(u32::MAX, |maximum| {
+			u32::try_from(maximum).unwrap().saturating_mul(page)
+		}),
 	}
 }
 
-fn build_element_items(items: ElementItems<'_>) -> Vec<ElementItemPlan> {
+fn memories(section: SectionLimited<'_, wasmparser::MemoryType>) -> Vec<MemoryPlan> {
+	section
+		.into_iter()
+		.map(Result::unwrap)
+		.map(memory)
+		.collect()
+}
+
+fn globals(section: SectionLimited<'_, wasmparser::Global<'_>>) -> Vec<ConstantExpression> {
+	section
+		.into_iter()
+		.map(Result::unwrap)
+		.map(|global| constant_expression(&global.init_expr))
+		.collect()
+}
+
+fn export_kind(kind: ExternalKind) -> ExportKind {
+	match kind {
+		ExternalKind::Func => ExportKind::Function,
+		ExternalKind::Table => ExportKind::Table,
+		ExternalKind::Memory => ExportKind::Memory,
+		ExternalKind::Global => ExportKind::Global,
+		ExternalKind::Tag => unimplemented!("`Tag`"),
+		ExternalKind::FuncExact => unimplemented!("`FuncExact`"),
+	}
+}
+
+fn exports(section: SectionLimited<'_, wasmparser::Export<'_>>) -> Vec<ExportPlan> {
+	section
+		.into_iter()
+		.map(Result::unwrap)
+		.map(|export| ExportPlan {
+			identifier: Arc::<str>::from(export.name),
+			kind: export_kind(export.kind),
+			index: export.index,
+		})
+		.collect()
+}
+
+fn element_items(items: ElementItems<'_>) -> Vec<ElementItemPlan> {
 	match items {
 		ElementItems::Functions(section) => section
 			.into_iter()
@@ -147,66 +150,58 @@ fn build_element_items(items: ElementItems<'_>) -> Vec<ElementItemPlan> {
 		ElementItems::Expressions(_, section) => section
 			.into_iter()
 			.map(Result::unwrap)
-			.map(|expression| ElementItemPlan::Expression(ConstantExpression::parse(&expression)))
+			.map(|expression| ElementItemPlan::Expression(constant_expression(&expression)))
 			.collect(),
 	}
 }
 
-impl ElementKindPlan {
-	fn build(kind: &wasmparser::ElementKind<'_>) -> Self {
-		match kind {
-			wasmparser::ElementKind::Passive => Self::Passive,
-			wasmparser::ElementKind::Active {
-				table_index,
-				offset_expr: offset_expression,
-			} => Self::Active {
-				table: table_index.unwrap_or(0),
-				offset: ConstantExpression::parse(offset_expression),
-			},
-			wasmparser::ElementKind::Declared => Self::Declared,
-		}
+fn element_kind(kind: &wasmparser::ElementKind<'_>) -> ElementKindPlan {
+	match kind {
+		wasmparser::ElementKind::Passive => ElementKindPlan::Passive,
+		wasmparser::ElementKind::Active {
+			table_index,
+			offset_expr: offset_expression,
+		} => ElementKindPlan::Active {
+			table: table_index.unwrap_or(0),
+			offset: constant_expression(offset_expression),
+		},
+		wasmparser::ElementKind::Declared => ElementKindPlan::Declared,
 	}
 }
 
-impl ElementPlan {
-	fn build_all(section: SectionLimited<'_, wasmparser::Element<'_>>) -> Vec<Self> {
-		section
-			.into_iter()
-			.map(Result::unwrap)
-			.map(|element| Self {
-				items: build_element_items(element.items),
-				kind: ElementKindPlan::build(&element.kind),
-			})
-			.collect()
+fn elements(section: SectionLimited<'_, wasmparser::Element<'_>>) -> Vec<ElementPlan> {
+	section
+		.into_iter()
+		.map(Result::unwrap)
+		.map(|element| ElementPlan {
+			items: element_items(element.items),
+			kind: element_kind(&element.kind),
+		})
+		.collect()
+}
+
+fn data_mode(kind: &wasmparser::DataKind<'_>) -> DataModePlan {
+	match kind {
+		wasmparser::DataKind::Passive => DataModePlan::Passive,
+		wasmparser::DataKind::Active {
+			memory_index,
+			offset_expr: offset_expression,
+		} => DataModePlan::Active {
+			memory: *memory_index,
+			offset: constant_expression(offset_expression),
+		},
 	}
 }
 
-impl DataModePlan {
-	fn build(kind: &wasmparser::DataKind<'_>) -> Self {
-		match kind {
-			wasmparser::DataKind::Passive => Self::Passive,
-			wasmparser::DataKind::Active {
-				memory_index,
-				offset_expr: offset_expression,
-			} => Self::Active {
-				memory: *memory_index,
-				offset: ConstantExpression::parse(offset_expression),
-			},
-		}
-	}
-}
-
-impl DataPlan {
-	fn build_all(section: SectionLimited<'_, wasmparser::Data<'_>>) -> Vec<Self> {
-		section
-			.into_iter()
-			.map(Result::unwrap)
-			.map(|data| Self {
-				bytes: Arc::<[u8]>::from(data.data),
-				kind: DataModePlan::build(&data.kind),
-			})
-			.collect()
-	}
+fn datas(section: SectionLimited<'_, wasmparser::Data<'_>>) -> Vec<DataPlan> {
+	section
+		.into_iter()
+		.map(Result::unwrap)
+		.map(|data| DataPlan {
+			bytes: Arc::<[u8]>::from(data.data),
+			kind: data_mode(&data.kind),
+		})
+		.collect()
 }
 
 pub struct Module<'data> {
@@ -264,31 +259,31 @@ impl<'data> Module<'data> {
 
 			Payload::TypeSection(section) => types.add_sub_types(section),
 			Payload::ImportSection(section) => {
-				self.environment.imports = ImportPlan::build_all(section, types);
+				self.environment.imports = imports(section, types);
 			}
 			Payload::FunctionSection(section) => types.add_functions(section),
 			Payload::TableSection(section) => {
-				self.environment.tables = TablePlan::build_all(section);
+				self.environment.tables = tables(section);
 			}
 			Payload::MemorySection(section) => {
-				self.environment.memories = MemoryPlan::build_all(section);
+				self.environment.memories = memories(section);
 			}
 			Payload::TagSection(section) => {
 				if section.count() != 0 {
 					unimplemented!("`Tag`s are not supported yet");
 				}
 			}
-			Payload::GlobalSection(section) => self.environment.globals = build_globals(section),
+			Payload::GlobalSection(section) => self.environment.globals = globals(section),
 			Payload::ExportSection(section) => {
-				self.environment.exports = ExportPlan::build_all(section);
+				self.environment.exports = exports(section);
 			}
 			Payload::StartSection { func: function, .. } => {
 				self.environment.start = Some(function);
 			}
 			Payload::ElementSection(section) => {
-				self.environment.elements = ElementPlan::build_all(section);
+				self.environment.elements = elements(section);
 			}
-			Payload::DataSection(section) => self.environment.datas = DataPlan::build_all(section),
+			Payload::DataSection(section) => self.environment.datas = datas(section),
 
 			Payload::CodeSectionStart { count, .. } => {
 				self.code.reserve_exact(count.try_into().unwrap());
@@ -318,17 +313,27 @@ impl<'data> Module<'data> {
 		if self.resources.is_empty() {
 			return;
 		}
-		let imports = self.environment.imports.iter().filter(|i| matches!(i.kind, ImportKind::Function)).count();
+		let imports = self.environment.imported_count(ImportKind::Function);
 		let mut masks = vec![0_u64; imports + self.code.len()];
 		for &(function, mask) in &self.resources {
 			masks[usize::try_from(function).unwrap()] |= mask;
 		}
-		let callees: Vec<Vec<usize>> = self.code.iter().map(|body| {
-			body.get_operators_reader().unwrap().into_iter().filter_map(|op| match op.unwrap() {
-				wasmparser::Operator::Call { function_index } => Some(usize::try_from(function_index).unwrap()),
-				_ => None,
-			}).collect()
-		}).collect();
+		let callees: Vec<Vec<usize>> = self
+			.code
+			.iter()
+			.map(|body| {
+				body.get_operators_reader()
+					.unwrap()
+					.into_iter()
+					.filter_map(|op| match op.unwrap() {
+						Operator::Call { function_index } => {
+							Some(usize::try_from(function_index).unwrap())
+						}
+						_ => None,
+					})
+					.collect()
+			})
+			.collect();
 		let mut changed = true;
 		while changed {
 			changed = false;

@@ -1,6 +1,6 @@
 use wasmparser::{BlockType, BrTable, FuncType, Ieee32, Ieee64, MemArg, Operator, OperatorsReader};
 
-use web_assembly_graph::{
+use control_flow_graph::{
 	ControlFlowGraph,
 	instruction::{ExtendType, LoadType, Location, StoreType, integer, number},
 };
@@ -739,7 +739,11 @@ impl ExpressionBuilder {
 			Operator::BrTable { ref targets } => self.handle_br_table(targets),
 			Operator::Return => self.handle_return(),
 			Operator::Call { function_index } => {
-				self.handle_call(function_index, types.get_function_type(function_index), types.get_resources(function_index));
+				self.handle_call(
+					function_index,
+					types.get_function_type(function_index),
+					types.get_resources(function_index),
+				);
 			}
 			Operator::CallIndirect {
 				type_index,

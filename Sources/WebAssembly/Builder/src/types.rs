@@ -33,7 +33,11 @@ impl Types {
 	#[must_use]
 	/// Returns the resources a function acts on (none when undeclared).
 	pub fn get_resources(&self, function: u32) -> u64 {
-		usize::try_from(function).ok().and_then(|f| self.resources.get(f)).copied().unwrap_or(0)
+		usize::try_from(function)
+			.ok()
+			.and_then(|f| self.resources.get(f))
+			.copied()
+			.unwrap_or(0)
 	}
 
 	/// Adds sub types from a recursion group section.

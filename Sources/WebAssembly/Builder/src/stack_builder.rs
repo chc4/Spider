@@ -1,7 +1,7 @@
 use list::resizable::Resizable;
 use wasmparser::{BlockType, FuncType};
 
-use web_assembly_graph::instruction::Name;
+use control_flow_graph::instruction::Name;
 
 use super::types::Types;
 

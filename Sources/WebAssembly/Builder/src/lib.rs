@@ -1,25 +1,21 @@
-//! WebAssembly control flow builder for converting operators into structured IR.
+//! Builds a WebAssembly function's control flow graph from its operators.
 
 use wasmparser::{BlockType, OperatorsReader};
 
-use web_assembly_graph::ControlFlowGraph;
-use web_assembly_structurer::ControlFlowStructurer;
+use control_flow_graph::ControlFlowGraph;
 
-use self::{expression_builder::ExpressionBuilder, topological_compactor::TopologicalCompactor};
+use self::expression_builder::ExpressionBuilder;
 
 pub use self::types::Types;
 
 mod code_builder;
 mod expression_builder;
 mod stack_builder;
-mod topological_compactor;
 mod types;
 
-/// Builds a structured control flow graph from WebAssembly operators.
+/// Builds the unstructured control flow graph of WebAssembly operators.
 pub struct ControlFlowBuilder {
 	expression_builder: ExpressionBuilder,
-	topological_compactor: TopologicalCompactor,
-	control_flow_structurer: ControlFlowStructurer,
 }
 
 impl ControlFlowBuilder {
@@ -28,16 +24,10 @@ impl ControlFlowBuilder {
 	pub const fn new() -> Self {
 		Self {
 			expression_builder: ExpressionBuilder::new(),
-			topological_compactor: TopologicalCompactor::new(),
-			control_flow_structurer: ControlFlowStructurer::new(),
 		}
 	}
 
-	/// Builds and restructures the control flow graph from WebAssembly operators.
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "build requires graph output and complete function context"
-	)]
+	/// Fills the graph with the control flow of the WebAssembly operators.
 	pub fn run(
 		&mut self,
 		graph: &mut ControlFlowGraph,
@@ -48,13 +38,6 @@ impl ControlFlowBuilder {
 	) {
 		self.expression_builder
 			.run(graph, types, function_type, locals, operators);
-
-		self.topological_compactor.run(&mut graph.basic_blocks, 0);
-
-		let exit = graph.add_no_operation();
-
-		self.control_flow_structurer.run(graph, 0, exit);
-		self.topological_compactor.run(&mut graph.basic_blocks, 0);
 	}
 }
 

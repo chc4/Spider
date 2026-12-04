@@ -3,6 +3,7 @@ resolver = "2"
 members = [
 	"Conformance",
 	"Fuzzer",
+	"Sources/ControlFlow/*",
 	"Sources/TuringMachine/*",
 	"Sources/WebAssembly/*",
 	"IR/*",
@@ -24,7 +25,10 @@ luau-builder = { path = "Targets/Luau/Builder" }
 luau-foreign = { path = "Targets/Luau/Foreign" }
 luau-lower = { path = "Targets/Luau/Lower" }
 luau-printer = { path = "Targets/Luau/Printer" }
-web-assembly-graph = { path = "Sources/WebAssembly/Graph" }
+control-flow-graph = { path = "Sources/ControlFlow/Graph" }
+control-flow-lifter = { path = "Sources/ControlFlow/Lifter" }
+control-flow-liveness = { path = "Sources/ControlFlow/Liveness" }
+control-flow-structurer = { path = "Sources/ControlFlow/Structurer" }
 web-assembly-lifter = { path = "Sources/WebAssembly/Lifter" }
 
 list = { git = "https://github.com/SovereignSatellite/RustListDataStructure.git", rev = "a236bf9" }

@@ -7,12 +7,10 @@ edition = "2024"
 workspace = true
 
 [dependencies]
+control-flow-graph.workspace = true
+control-flow-lifter.workspace = true
 ir-graph.workspace = true
-list.workspace = true
 parking_lot.workspace = true
-stacker.workspace = true
 wasmparser.workspace = true
-web-assembly-graph.workspace = true
 
 web-assembly-builder = { path = "../Builder" }
-web-assembly-liveness = { path = "../Liveness" }

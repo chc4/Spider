@@ -7,9 +7,7 @@ edition = "2024"
 workspace = true
 
 [dependencies]
+control-flow-graph.workspace = true
 list.workspace = true
 stacker.workspace = true
 wasmparser.workspace = true
-web-assembly-graph.workspace = true
-
-web-assembly-structurer = { path = "../Structurer" }
