@@ -13,9 +13,9 @@
 //! through the nodes of each region. The state enters every branch of a match and the states
 //! the branches leave are joined. Around a loop the state iterates with the carried values.
 //!
-//! A path ends at a trap, at a call of a function that has not returned on any path so far, and in
-//! a loop it never leaves. The walk still gives values to the nodes past the end, but the values
-//! and state of paths that end join only with those of other paths that end.
+//! A path ends at a trap, at a call that does not return, and in a loop it never leaves. The walk
+//! still gives values to the nodes past the end, but the values and state of paths that end join
+//! only with those of other paths that end.
 //!
 //! An output of a match or a loop may decide which branch a later match of the same region takes,
 //! as when structuring merges the exits of a loop into one and dispatches on which exit was taken.
@@ -35,13 +35,14 @@
 //! Every function nested in the interpreted region is interpreted for the arguments that its
 //! [`Summary::arguments`] gives. They are unknown unless the domain names them. The domain makes a
 //! [`Summary`] of what the function returns and the state it leaves, and each call of the function
-//! applies that summary to what the caller knows at the call. A function has no summary until a
-//! path through it returns, and from then on its summary only grows, because each new summary is
-//! widened with the previous one. A function is interpreted again whenever the summary of a
-//! function it calls changes, until no summary changes.
+//! applies that summary to what the caller knows at the call. The summary tells whether the call
+//! returns. A function has no summary until it is interpreted, and from then on its summary only
+//! grows, because each new summary is widened with the previous one. A function is interpreted
+//! again whenever the summary of a function it calls changes, until no summary changes.
 //! A call of a function that waits to be interpreted interprets it first, so a callee is summarized
 //! before the calls to it whatever order the functions come in. Functions that call each other
-//! are the exception: a call of a function being interpreted applies the summary it has so far.
+//! are the exception: a call of a function being interpreted applies the summary it has so far, and
+//! does not return while it has none.
 //! [`interpret_local`] skips all of this: it leaves the nested functions uninterpreted and sends
 //! every call to [`Domain::apply`].
 
@@ -92,6 +93,23 @@ impl<T: Lattice> Lattice for Vec<T> {
 	fn widen(&self, next: &Self, round: u32) -> Self {
 		assert_eq!(self.len(), next.len(), "widened values have the same ports");
 		self.iter().zip(next).map(|(value, next)| value.widen(next, round)).collect()
+	}
+}
+
+/// Nothing joins as the least value.
+impl<T: Lattice> Lattice for Option<T> {
+	fn join(&self, other: &Self) -> Self {
+		match (self, other) {
+			(Some(one), Some(other)) => Some(one.join(other)),
+			(one, other) => one.clone().or_else(|| other.clone()),
+		}
+	}
+
+	fn widen(&self, next: &Self, round: u32) -> Self {
+		match (self, next) {
+			(Some(one), Some(next)) => Some(one.widen(next, round)),
+			(one, next) => one.clone().or_else(|| next.clone()),
+		}
 	}
 }
 
@@ -152,8 +170,9 @@ pub trait Domain: Sized {
 }
 
 /// What interpreting a function tells the calls to it. A function is interpreted for
-/// [`Summary::arguments`] from [`Summary::entry_state`], and the values it returns and the state it
-/// leaves make its summary. Each call applies the summary to what its caller knows at the call.
+/// [`Summary::arguments`] from [`Summary::entry_state`]. Its summary is made from what its paths
+/// that return give and leave, and from the states its other paths end in. Each call applies the
+/// summary to what its caller knows at the call.
 pub trait Summary<D: Domain>: Lattice {
 	/// The values a function is interpreted for. A summary that relates what a function returns to
 	/// its arguments names them here, so that a call can put the caller's values in their place. By
@@ -166,12 +185,14 @@ pub trait Summary<D: Domain>: Lattice {
 	/// The state a function is interpreted from to make its summary.
 	fn entry_state(domain: &D) -> D::State;
 
-	/// The summary of a function that returns `results` and leaves `state`.
-	fn of(domain: &D, results: Vec<D::Value>, state: D::State) -> Self;
+	/// The summary of a function. `returned` has the values of its results and the state its paths
+	/// that return leave, if any path returns. `ended` is the join of the states its other paths
+	/// end in, if any path ends.
+	fn of(domain: &D, returned: Option<(Vec<D::Value>, D::State)>, ended: Option<D::State>) -> Self;
 
-	/// The values of a call's results, with `state` updated from before the call to after it.
-	/// `operands` has the caller's values at the call.
-	fn apply(&self, domain: &D, apply: &Apply, operands: &RegionFacts<D>, state: &mut D::State) -> Vec<D::Value>;
+	/// The values of a call's results, with `state` updated from before the call to after it, or
+	/// nothing when the call does not return. `operands` has the caller's values at the call.
+	fn apply(&self, domain: &D, apply: &Apply, operands: &RegionFacts<D>, state: &mut D::State) -> Option<Vec<D::Value>>;
 }
 
 /// The summary of a domain that does not follow calls: a call's results and the state after it are
@@ -190,13 +211,13 @@ impl<D: Domain> Summary<D> for Opaque {
 		domain.top_state()
 	}
 
-	fn of(_: &D, _: Vec<D::Value>, _: D::State) -> Self {
+	fn of(_: &D, _: Option<(Vec<D::Value>, D::State)>, _: Option<D::State>) -> Self {
 		Self
 	}
 
-	fn apply(&self, domain: &D, apply: &Apply, _: &RegionFacts<D>, state: &mut D::State) -> Vec<D::Value> {
+	fn apply(&self, domain: &D, apply: &Apply, _: &RegionFacts<D>, state: &mut D::State) -> Option<Vec<D::Value>> {
 		*state = domain.top_state();
-		vec![domain.top(); usize::from(apply.result_count)]
+		Some(vec![domain.top(); usize::from(apply.result_count)])
 	}
 }
 
@@ -319,7 +340,7 @@ impl<D: Domain> Interpretation<D> {
 		self.regions.get_mut(&region_address(region)).map(|interpreted| &mut interpreted.facts)
 	}
 
-	/// The summary of a function, unless no path through it returns.
+	/// The summary of a function.
 	#[must_use]
 	pub fn summary(&self, function: &Arc<Mutex<Function>>) -> Option<&D::Summary> {
 		self.summaries.get(&address(function))
@@ -445,9 +466,10 @@ fn run<D: Domain>(
 		}
 		walker.walk = Walk::new(unit);
 		let returned = walker.root(root, arguments, state.clone());
-		walker.regions[unit] = core::mem::take(&mut walker.walk.regions);
+		let walk = core::mem::replace(&mut walker.walk, Walk::new(unit));
+		walker.regions[unit] = walk.regions;
 		if summarized.is_some() {
-			walker.update(unit, returned.map(|(results, after)| D::Summary::of(domain, results, after)));
+			walker.update(unit, D::Summary::of(domain, returned, walk.ended));
 		}
 	}
 
@@ -467,7 +489,7 @@ struct Walker<'domain, D: Domain> {
 	walk: Walk<D>,
 	/// The unit of each summarized function, by address.
 	units: HashMap<usize, usize>,
-	/// Each unit's summary, once a path through it has returned.
+	/// Each unit's summary, once it has been interpreted.
 	summaries: Vec<Option<D::Summary>>,
 	/// The nested functions by unit. The root is not among them: it stays locked for the whole run,
 	/// so a call of it is never interpreted first.
@@ -489,11 +511,13 @@ struct Walk<D: Domain> {
 	unit: usize,
 	/// The facts of the regions walked so far, each the join of every visit to it in the walk.
 	regions: HashMap<usize, Interpreted<D>>,
+	/// The join of the states the paths that ended so far end in.
+	ended: Option<D::State>,
 }
 
 impl<D: Domain> Walk<D> {
 	fn new(unit: usize) -> Self {
-		Self { unit, regions: HashMap::new() }
+		Self { unit, regions: HashMap::new(), ended: None }
 	}
 }
 
@@ -619,17 +643,28 @@ impl<D: Domain> Walker<'_, D> {
 		let exits = self.region(&function, &guard.nodes, &arguments, D::Summary::entry_state(self.domain), true, &[]);
 		drop(guard);
 		self.active[unit] = false;
-		self.regions[unit] = core::mem::replace(&mut self.walk, caller).regions;
-		let summary = returned::<D>(exits).map(|(results, after)| D::Summary::of(self.domain, results, after));
-		self.update(unit, summary);
+		let walk = core::mem::replace(&mut self.walk, caller);
+		self.regions[unit] = walk.regions;
+		self.update(unit, D::Summary::of(self.domain, returned::<D>(exits), walk.ended));
 	}
 
 	/// Widens a unit's summary with a new one. The units that applied the summary wait to be
 	/// interpreted again if it changes.
-	fn update(&mut self, unit: usize, summary: Option<D::Summary>) {
-		let Some(summary) = summary else {
-			return;
-		};
+	/// Ends the paths of a partition in the state they are in, unless they ended before.
+	fn end(&mut self, partition: &mut Partition<D>) {
+		if partition.live {
+			partition.live = false;
+			self.ended(&partition.state);
+		}
+	}
+
+	/// Records that paths ended in `state`.
+	fn ended(&mut self, state: &D::State) {
+		let ended = self.walk.ended.take();
+		self.walk.ended = Some(ended.map_or_else(|| state.clone(), |ended| ended.join(state)));
+	}
+
+	fn update(&mut self, unit: usize, summary: D::Summary) {
 		let next = match &self.summaries[unit] {
 			Some(known) => known.widen(&summary, self.updates[unit]),
 			None => summary,
@@ -757,7 +792,7 @@ impl<D: Domain> Walker<'_, D> {
 	}
 
 	/// The values of a node that is not a match or a loop. The paths of the partition end at a trap
-	/// and at a call of a function that has not returned so far.
+	/// and at a call that does not return.
 	fn plain(&mut self, node: &Node, arguments: &[D::Value], partition: &mut Partition<D>) -> Vec<D::Value> {
 		match node.shape() {
 			Shape::BranchResults(_) | Shape::RepeatResults(_) => Vec::new(),
@@ -771,12 +806,15 @@ impl<D: Domain> Walker<'_, D> {
 				}
 				Node::FunctionResults(_) => Vec::new(),
 				Node::Identity(Identity { sources }) | Node::Fence(Fence { sources }) => partition.values.values_of(sources),
-				Node::Apply(apply) => self.call(apply, &partition.values, &mut partition.state).unwrap_or_else(|| {
-					partition.live = false;
-					vec![self.domain.top(); usize::from(apply.result_count)]
-				}),
+				Node::Apply(apply) => match self.call(apply, &partition.values, &mut partition.state) {
+					Some(values) => values,
+					None => {
+						self.end(partition);
+						vec![self.domain.top(); usize::from(apply.result_count)]
+					}
+				},
 				Node::Trap => {
-					partition.live = false;
+					self.end(partition);
 					self.transfer(node, &partition.values, &mut partition.state)
 				}
 				_ => self.transfer(node, &partition.values, &mut partition.state),
@@ -810,8 +848,8 @@ impl<D: Domain> Walker<'_, D> {
 		values
 	}
 
-	/// A call of a function interpreted in the tree applies the function's summary, and gives
-	/// nothing while the function has not returned. The domain handles any other call.
+	/// A call of a function interpreted in the tree applies the function's summary, and does not
+	/// return while the function has no summary yet. The domain handles any other call.
 	fn call(&mut self, apply: &Apply, facts: &RegionFacts<D>, state: &mut D::State) -> Option<Vec<D::Value>> {
 		let unit = self.domain.callee(apply, facts).and_then(|function| self.units.get(&address(&function)).copied());
 		let values = match unit {
@@ -820,7 +858,7 @@ impl<D: Domain> Walker<'_, D> {
 					stacker::maybe_grow(0x1_0000, 0x10_0000, || self.summarize(unit));
 				}
 				self.dependents[unit].insert(self.walk.unit);
-				self.summaries[unit].as_ref()?.apply(self.domain, apply, facts, state)
+				self.summaries[unit].as_ref()?.apply(self.domain, apply, facts, state)?
 			}
 			None => self.domain.apply(apply, facts, state),
 		};
@@ -870,6 +908,9 @@ impl<D: Domain> Walker<'_, D> {
 					return leaving;
 				}
 				let every = walked.into_iter().map(|(exit, _)| exit).reduce(|joined, exit| joined.join(&exit)).expect("a walk has a partition");
+				if partition.live {
+					self.ended(&every.state);
+				}
 				return vec![Exit::<D> { live: false, ..every }];
 			}
 			entry = next;
@@ -1095,20 +1136,44 @@ mod tests {
 		}
 	}
 
-	/// A call adds its callee's writes to the caller's.
-	impl Summary<Effects> for Effect {
+	/// What the paths through a function that return give, and the writes of the paths that end.
+	#[derive(Clone, PartialEq, Debug)]
+	struct Summarized {
+		returned: Option<Effect>,
+		ended: Option<Writes>,
+	}
+
+	impl Lattice for Summarized {
+		fn join(&self, other: &Self) -> Self {
+			Self { returned: self.returned.join(&other.returned), ended: self.ended.join(&other.ended) }
+		}
+
+		fn widen(&self, next: &Self, round: u32) -> Self {
+			Self { returned: self.returned.widen(&next.returned, round), ended: self.ended.widen(&next.ended, round) }
+		}
+	}
+
+	/// A call adds its callee's writes to the caller's, and does not return when no path through its
+	/// callee does.
+	impl Summary<Effects> for Summarized {
 		fn entry_state(_: &Effects) -> Writes {
 			Writes(0)
 		}
 
-		fn of(_: &Effects, results: Vec<Flat>, writes: Writes) -> Self {
-			Self { results, writes }
+		fn of(_: &Effects, returned: Option<(Vec<Flat>, Writes)>, ended: Option<Writes>) -> Self {
+			Self { returned: returned.map(|(results, writes)| Effect { results, writes }), ended }
 		}
 
-		fn apply(&self, _: &Effects, _: &Apply, _: &RegionFacts<Effects>, state: &mut Writes) -> Vec<Flat> {
-			state.0 = state.0.saturating_add(self.writes.0);
-			self.results.clone()
+		fn apply(&self, _: &Effects, _: &Apply, _: &RegionFacts<Effects>, state: &mut Writes) -> Option<Vec<Flat>> {
+			let effect = self.returned.as_ref()?;
+			state.0 = state.0.saturating_add(effect.writes.0);
+			Some(effect.results.clone())
 		}
+	}
+
+	/// What the paths through `function` that return give.
+	fn returned<'a>(interpretation: &'a Interpretation<Effects>, function: &Arc<Mutex<Function>>) -> Option<&'a Effect> {
+		interpretation.summary(function).unwrap().returned.as_ref()
 	}
 
 	/// A domain that knows constants, the functions that imports name, and how many writes were done.
@@ -1135,7 +1200,7 @@ mod tests {
 	impl Domain for Effects {
 		type Value = Flat;
 		type State = Writes;
-		type Summary = Effect;
+		type Summary = Summarized;
 
 		fn top(&self) -> Flat {
 			Flat::Top
@@ -1197,7 +1262,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["leaf", "caller"]);
 		let interpretation = interpret(&domain, &root);
-		let caller = interpretation.summary(domain.function("caller")).unwrap();
+		let caller = returned(&interpretation, domain.function("caller")).unwrap();
 		assert_eq!(caller.results, [Flat::Constant(7)]);
 		assert_eq!(caller.writes, Writes(2));
 	}
@@ -1221,7 +1286,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["caller", "middle", "leaf"]);
 		let interpretation = interpret(&domain, &root);
-		let caller = interpretation.summary(domain.function("caller")).unwrap();
+		let caller = returned(&interpretation, domain.function("caller")).unwrap();
 		assert_eq!((caller.results.as_slice(), caller.writes), ([Flat::Constant(7)].as_slice(), Writes(3)));
 		assert_eq!(domain.transferred_writes.load(Ordering::Relaxed), 3, "each function is interpreted once");
 	}
@@ -1251,7 +1316,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["chosen"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("chosen")).unwrap().writes, Writes(1));
+		assert_eq!(returned(&interpretation, domain.function("chosen")).unwrap().writes, Writes(1));
 	}
 
 	/// Adds a match on `condition` whose branch `i` writes `writes[i]` times and returns `i`.
@@ -1294,8 +1359,8 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["along", "through"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("along")).unwrap().writes, Writes(2));
-		assert_eq!(interpretation.summary(domain.function("through")).unwrap().writes, Writes(2));
+		assert_eq!(returned(&interpretation, domain.function("along")).unwrap().writes, Writes(2));
+		assert_eq!(returned(&interpretation, domain.function("through")).unwrap().writes, Writes(2));
 	}
 
 	#[test]
@@ -1322,8 +1387,8 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["computed", "passed"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("computed")).unwrap().writes, Writes(2));
-		assert_eq!(interpretation.summary(domain.function("passed")).unwrap().writes, Writes(2));
+		assert_eq!(returned(&interpretation, domain.function("computed")).unwrap().writes, Writes(2));
+		assert_eq!(returned(&interpretation, domain.function("passed")).unwrap().writes, Writes(2));
 	}
 
 	#[test]
@@ -1341,7 +1406,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["many"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("many")).unwrap().writes, Writes(SELECTORS.into()));
+		assert_eq!(returned(&interpretation, domain.function("many")).unwrap().writes, Writes(SELECTORS.into()));
 		let bound = 2 * u32::from(SELECTORS) * u32::try_from(super::MAX_PARTITIONS).unwrap();
 		assert!(domain.transferred_writes.load(Ordering::Relaxed) <= bound);
 	}
@@ -1362,14 +1427,20 @@ mod tests {
 				);
 				vec![Link(matcher, 0)]
 			});
-			let trapping = Function::add_into(nodes, 0, |nodes, _| vec![Node::add_trap_into(nodes)]);
+			let trapping = Function::add_into(nodes, 0, |nodes, _| {
+				write(nodes);
+				let trap = Node::add_trap_into(nodes);
+				write(nodes);
+				vec![trap]
+			});
 			vec![guarded, trapping]
 		});
 		let domain = Effects::new(&root, &["guarded", "trapping"]);
 		let interpretation = interpret(&domain, &root);
-		let guarded = interpretation.summary(domain.function("guarded")).unwrap();
+		let guarded = returned(&interpretation, domain.function("guarded")).unwrap();
 		assert_eq!((guarded.results.as_slice(), guarded.writes), ([Flat::Constant(7)].as_slice(), Writes(0)));
-		assert!(interpretation.summary(domain.function("trapping")).is_none());
+		let trapping = interpretation.summary(domain.function("trapping")).unwrap();
+		assert_eq!((trapping.returned.as_ref(), trapping.ended), (None, Some(Writes(1))));
 	}
 
 	#[test]
@@ -1409,7 +1480,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["first", "outer", "inner"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("first")).unwrap().results, [Flat::Top]);
+		assert_eq!(returned(&interpretation, domain.function("first")).unwrap().results, [Flat::Top]);
 	}
 
 	#[test]
@@ -1433,7 +1504,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["leaving"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("leaving")).unwrap().results, [Flat::Constant(7)]);
+		assert_eq!(returned(&interpretation, domain.function("leaving")).unwrap().results, [Flat::Constant(7)]);
 	}
 
 	#[test]
@@ -1459,7 +1530,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["stuck"]);
 		let interpretation = interpret(&domain, &root);
-		let summary = interpretation.summary(domain.function("stuck")).unwrap();
+		let summary = returned(&interpretation, domain.function("stuck")).unwrap();
 		assert_eq!((summary.results.as_slice(), summary.writes), ([Flat::Constant(7)].as_slice(), Writes(0)));
 	}
 
@@ -1495,8 +1566,8 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["branchy", "looping"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("branchy")).unwrap().writes, Writes(3));
-		assert!(interpretation.summary(domain.function("looping")).is_none());
+		assert_eq!(returned(&interpretation, domain.function("branchy")).unwrap().writes, Writes(3));
+		assert!(returned(&interpretation, domain.function("looping")).is_none());
 	}
 
 	#[test]
@@ -1519,7 +1590,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["recursive"]);
 		let interpretation = interpret(&domain, &root);
-		let summary = interpretation.summary(domain.function("recursive")).unwrap();
+		let summary = returned(&interpretation, domain.function("recursive")).unwrap();
 		assert_eq!(summary.results, [Flat::Constant(1)]);
 		assert_eq!(summary.writes, Writes(u32::MAX));
 	}
@@ -1554,23 +1625,23 @@ mod tests {
 	}
 
 	/// A call puts the caller's values in place of the arguments its callee returns.
-	impl Summary<Relations> for Returns {
+	impl Summary<Relations> for Option<Returns> {
 		fn arguments(_: &Relations, _: &Arc<Mutex<Function>>, count: usize) -> Vec<Symbolic> {
 			(0..count).map(Symbolic::Argument).collect()
 		}
 
 		fn entry_state(_: &Relations) {}
 
-		fn of(_: &Relations, results: Vec<Symbolic>, (): ()) -> Self {
-			Self(results)
+		fn of(_: &Relations, returned: Option<(Vec<Symbolic>, ())>, _: Option<()>) -> Self {
+			returned.map(|(results, ())| Returns(results))
 		}
 
-		fn apply(&self, _: &Relations, apply: &Apply, operands: &RegionFacts<Relations>, (): &mut ()) -> Vec<Symbolic> {
+		fn apply(&self, _: &Relations, apply: &Apply, operands: &RegionFacts<Relations>, (): &mut ()) -> Option<Vec<Symbolic>> {
 			let substitute = |value: &Symbolic| match *value {
 				Symbolic::Argument(index) => operands.value(apply.arguments[index]).clone(),
 				_ => value.clone(),
 			};
-			self.0.iter().map(substitute).collect()
+			Some(self.as_ref()?.0.iter().map(substitute).collect())
 		}
 	}
 
@@ -1582,7 +1653,7 @@ mod tests {
 	impl Domain for Relations {
 		type Value = Symbolic;
 		type State = ();
-		type Summary = Returns;
+		type Summary = Option<Returns>;
 
 		fn top(&self) -> Symbolic {
 			Symbolic::Top
@@ -1623,8 +1694,9 @@ mod tests {
 		drop(guard);
 		let domain = Relations { functions };
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(&domain.functions[0].1).unwrap().0, [Symbolic::Argument(1)]);
-		assert_eq!(interpretation.summary(&domain.functions[1].1).unwrap().0, [Symbolic::Constant(4)]);
+		let returns = |function: &Arc<Mutex<Function>>| &interpretation.summary(function).unwrap().as_ref().unwrap().0;
+		assert_eq!(*returns(&domain.functions[0].1), [Symbolic::Argument(1)]);
+		assert_eq!(*returns(&domain.functions[1].1), [Symbolic::Constant(4)]);
 	}
 
 	#[test]
