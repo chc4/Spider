@@ -13,13 +13,20 @@
 //! through the nodes of each region. The state enters every branch of a match and the states
 //! the branches leave are joined. Around a loop the state iterates with the carried values.
 //!
+//! A path ends at a trap, at a call of a function that has not returned on any path so far, and in
+//! a loop it never leaves. The walk still gives values to the nodes past the end, but the values
+//! and state of paths that end join only with those of other paths that end.
+//!
 //! An output of a match or a loop may decide which branch a later match of the same region takes,
 //! as when structuring merges the exits of a loop into one and dispatches on which exit was taken.
 //! Joining the paths that give such a selector different values would send every path through
-//! every branch of the later match. The walk instead keeps those paths apart until the last match
-//! the selector decides: each partition of the paths carries its own values and state, and each
-//! takes only the branch its selector value selects. A branch or loop body whose results become
-//! such a selector keeps its paths apart by those results in the same way.
+//! every branch of the later match. The walk instead keeps those paths apart until the last node
+//! that uses the selector: each partition of the paths carries its own values and state, and each
+//! takes only the branch its selector values select. A selector is a match's condition, a value a
+//! selector is computed from, or an argument of a branch or loop body that is a selector there. A
+//! branch or loop body whose results become selectors keeps its paths apart by those results in
+//! the same way. The rounds of a loop join the paths that repeat it, so the values it carries
+//! around are not kept apart. Past a bound on the partitions of a region the walk joins them.
 //!
 //! Nodes are visited in a topological order the walker computes. Index order is not one: the
 //! rewrites of an optimization round append the nodes they create, so a node may use a node with
@@ -28,9 +35,10 @@
 //! Every function nested in the interpreted region is interpreted for the arguments that its
 //! [`Summary::arguments`] gives. They are unknown unless the domain names them. The domain makes a
 //! [`Summary`] of what the function returns and the state it leaves, and each call of the function
-//! applies that summary to what the caller knows at the call. Summaries start out pending
-//! and only grow, because each new summary is widened with the previous one. A function is
-//! interpreted again whenever the summary of a function it calls changes, until no summary changes.
+//! applies that summary to what the caller knows at the call. A function has no summary until a
+//! path through it returns, and from then on its summary only grows, because each new summary is
+//! widened with the previous one. A function is interpreted again whenever the summary of a
+//! function it calls changes, until no summary changes.
 //! A call of a function that waits to be interpreted interprets it first, so a callee is summarized
 //! before the calls to it whatever order the functions come in. Functions that call each other
 //! are the exception: a call of a function being interpreted applies the summary it has so far.
@@ -119,24 +127,10 @@ pub trait Domain: Sized {
 	fn transfer(&self, node: &Node, operands: &RegionFacts<Self>, state: &mut Self::State) -> Vec<Self::Value>;
 
 	/// The branch a match takes when its condition has this value, if the value tells. Only that
-	/// branch is then interpreted, and the walk keeps apart the paths that select different
-	/// branches. See the module docs. By default every branch may be taken.
+	/// branch is then interpreted. By default every branch may be taken.
 	fn selected(&self, condition: &Self::Value) -> Option<usize> {
 		let _ = condition;
 		None
-	}
-
-	/// Whether any path can be in this state. Where paths join, the values of unreachable paths are
-	/// dropped, unless every joined path is unreachable. By default every state is reachable.
-	fn reachable(&self, state: &Self::State) -> bool {
-		let _ = state;
-		true
-	}
-
-	/// Makes `state` one that no path can be in. A loop that every path repeats leaves its state so.
-	/// By default the state stays as it is.
-	fn unreachable(&self, state: &mut Self::State) {
-		let _ = state;
 	}
 
 	/// The function a call calls, when the values of its operands tell. A call of a function
@@ -169,12 +163,6 @@ pub trait Summary<D: Domain>: Lattice {
 		vec![domain.top(); count]
 	}
 
-	/// The summary of a function that has not returned yet, as a recursive call sees in the first
-	/// rounds. Such a call is unreachable so far, so the least summary the domain has gives the most
-	/// precise fixpoint, and any sound summary is allowed. `results` is the function's number of
-	/// results.
-	fn pending(domain: &D, results: usize) -> Self;
-
 	/// The state a function is interpreted from to make its summary.
 	fn entry_state(domain: &D) -> D::State;
 
@@ -198,10 +186,6 @@ impl Lattice for Opaque {
 }
 
 impl<D: Domain> Summary<D> for Opaque {
-	fn pending(_: &D, _: usize) -> Self {
-		Self
-	}
-
 	fn entry_state(domain: &D) -> D::State {
 		domain.top_state()
 	}
@@ -335,7 +319,7 @@ impl<D: Domain> Interpretation<D> {
 		self.regions.get_mut(&region_address(region)).map(|interpreted| &mut interpreted.facts)
 	}
 
-	/// The summary of a function.
+	/// The summary of a function, unless no path through it returns.
 	#[must_use]
 	pub fn summary(&self, function: &Arc<Mutex<Function>>) -> Option<&D::Summary> {
 		self.summaries.get(&address(function))
@@ -421,14 +405,6 @@ pub fn argument_count(nodes: &[Node]) -> usize {
 	usize::from(nodes[usize::try_from(Function::ARGUMENTS_ID).unwrap()].result_count())
 }
 
-fn result_count(region: &Region) -> usize {
-	match region {
-		Region::Function(guard) => guard.results().sources.len(),
-		Region::Branch(guard) => guard.results().sources.len(),
-		Region::Repeat(guard) => guard.results().sources.len(),
-	}
-}
-
 /// Interprets `functions` and then `root`, each again whenever a summary it asked for changes.
 /// `functions` are functions nested in `root`, each after the functions nested in it, and a call
 /// of any other function goes to the domain. When `root` is the body of a function interpreted for
@@ -449,54 +425,54 @@ fn run<D: Domain>(
 	}
 
 	let summarized_functions: Vec<&Arc<Mutex<Function>>> = functions.iter().chain(summarized).collect();
-	// The root stays locked for the whole run, so its result count comes from the locked region.
-	let pending = functions
-		.iter()
-		.map(|function| function.lock().results().sources.len())
-		.chain(summarized.map(|_| result_count(root)))
-		.map(|results| D::Summary::pending(domain, results))
-		.collect();
 	let mut walker = Walker {
 		domain,
-		regions: HashMap::new(),
+		regions: (0..=root_unit).map(|_| HashMap::new()).collect(),
+		walk: Walk::new(root_unit),
 		units,
-		summaries: pending,
-		reads: BTreeSet::new(),
+		summaries: vec![None; root_unit + 1],
 		functions: functions.clone(),
 		dependents: vec![BTreeSet::new(); root_unit + 1],
 		updates: vec![0; root_unit + 1],
 		queue: (0..=root_unit).collect(),
 		active: vec![false; root_unit],
-		joining: false,
+		plans: HashMap::new(),
 	};
 	while let Some(unit) = walker.queue.pop_first() {
 		if unit != root_unit {
 			walker.summarize(unit);
 			continue;
 		}
-		let (results, after) = walker.root(root, arguments, state.clone());
-		let reads = std::mem::take(&mut walker.reads);
-		let summary = summarized.map(|_| D::Summary::of(domain, results, after));
-		walker.update(unit, &reads, summary);
+		walker.walk = Walk::new(unit);
+		let returned = walker.root(root, arguments, state.clone());
+		walker.regions[unit] = core::mem::take(&mut walker.walk.regions);
+		if summarized.is_some() {
+			walker.update(unit, returned.map(|(results, after)| D::Summary::of(domain, results, after)));
+		}
 	}
 
-	let summaries = summarized_functions.iter().map(|function| address(function)).zip(walker.summaries).collect();
-	Interpretation { regions: walker.regions, summaries }
+	let summaries = summarized_functions
+		.iter()
+		.zip(walker.summaries)
+		.filter_map(|(function, summary)| Some((address(function), summary?)))
+		.collect();
+	Interpretation { regions: walker.regions.into_iter().flatten().collect(), summaries }
 }
 
 struct Walker<'domain, D: Domain> {
 	domain: &'domain D,
-	regions: HashMap<usize, Interpreted<D>>,
+	/// The facts of each unit's regions from its last walk.
+	regions: Vec<HashMap<usize, Interpreted<D>>>,
+	/// The walk of the unit being interpreted.
+	walk: Walk<D>,
 	/// The unit of each summarized function, by address.
 	units: HashMap<usize, usize>,
-	/// Each unit's summary.
-	summaries: Vec<D::Summary>,
-	/// The units whose summaries the unit being interpreted applied.
-	reads: BTreeSet<usize>,
+	/// Each unit's summary, once a path through it has returned.
+	summaries: Vec<Option<D::Summary>>,
 	/// The nested functions by unit. The root is not among them: it stays locked for the whole run,
 	/// so a call of it is never interpreted first.
 	functions: Vec<Arc<Mutex<Function>>>,
-	/// The units that applied each unit's summary when they were last interpreted.
+	/// The units that applied each unit's summary.
 	dependents: Vec<BTreeSet<usize>>,
 	/// How many times each unit's summary has been widened.
 	updates: Vec<u32>,
@@ -504,64 +480,80 @@ struct Walker<'domain, D: Domain> {
 	queue: BTreeSet<usize>,
 	/// Whether each nested function is being interpreted.
 	active: Vec<bool>,
-	/// Whether the regions being walked were already walked for another partition of an enclosing
-	/// region, so that the facts they record join the facts recorded before.
-	joining: bool,
+	/// The plan of each region walked so far, by its address and the result ports kept apart.
+	plans: HashMap<(usize, Vec<u16>), Arc<Plan>>,
 }
 
-/// The values a region's results have on one partition of its paths, and the state they leave.
-type Exit<D> = (Vec<<D as Domain>::Value>, <D as Domain>::State);
-
-/// The links of a region whose values decide which branch a match takes, in the region or after it
-/// through the region's results. See the module docs.
-struct Selectors {
-	/// Each selector with the position in the walk's order of the last match it decides. A
-	/// selector that leaves the region is live to the end.
-	links: BTreeMap<Link, usize>,
-	/// The position of each node in the walk's order.
-	positions: Vec<usize>,
+/// One walk of a unit.
+struct Walk<D: Domain> {
+	unit: usize,
+	/// The facts of the regions walked so far, each the join of every visit to it in the walk.
+	regions: HashMap<usize, Interpreted<D>>,
 }
 
-impl Selectors {
-	/// The selectors of the region with these nodes. The walk visits them in `order`, and the
-	/// region's `results` at the `exits` ports are selectors after it.
-	fn new(nodes: &[Node], order: &[usize], results: &[Link], exits: &[u16]) -> Self {
-		let mut positions = vec![0; nodes.len()];
-		let mut links = BTreeMap::new();
-		for (position, &id) in order.iter().enumerate() {
-			positions[id] = position;
-			if let Shape::Match(matcher) = nodes[id].shape() {
-				let last = links.entry(matcher.lock().condition).or_insert(position);
-				*last = (*last).max(position);
-			}
-		}
-		for &port in exits {
-			links.insert(results[usize::from(port)], usize::MAX);
-		}
-		Self { links, positions }
+impl<D: Domain> Walk<D> {
+	fn new(unit: usize) -> Self {
+		Self { unit, regions: HashMap::new() }
 	}
+}
 
+/// A partition of the paths through a region: what they give, the state they leave, and whether
+/// any of them goes on. See the module docs.
+#[derive(Clone, PartialEq)]
+struct Paths<T, S> {
+	values: T,
+	state: S,
+	live: bool,
+}
+
+impl<T: Lattice, S: Lattice> Lattice for Paths<T, S> {
+	fn join(&self, other: &Self) -> Self {
+		Self { values: self.values.join(&other.values), state: self.state.join(&other.state), live: self.live || other.live }
+	}
+}
+
+/// The paths of a partition partway through a region, with the values of the nodes walked so far.
+type Partition<D> = Paths<RegionFacts<D>, <D as Domain>::State>;
+
+/// The paths of a partition at the end of a region, with the values of its results.
+type Exit<D> = Paths<Vec<<D as Domain>::Value>, <D as Domain>::State>;
+
+/// The most partitions a region's walk keeps apart. Past it the live partitions are joined, so that
+/// a region with many selectors is walked a bounded number of times.
+const MAX_PARTITIONS: usize = 16;
+
+/// How the walk visits a region's nodes, and which of their outputs keep its paths apart.
+struct Plan {
+	/// The ids of the region's nodes, each after every node it uses.
+	order: Vec<usize>,
+	/// The position of each node in `order`.
+	positions: Vec<usize>,
+	/// The links the region returns, ending with a loop body's continuation condition.
+	results: Vec<Link>,
+	/// Each selector with the position in `order` of the last node that uses it. A selector among
+	/// the results is live to the end. See the module docs.
+	selectors: BTreeMap<Link, usize>,
+	/// The ports of the region's arguments that are selectors.
+	arguments: Vec<u16>,
+}
+
+impl Plan {
 	/// The output ports of node `id` that are selectors.
 	fn ports(&self, id: usize) -> Vec<u16> {
-		self.links.keys().filter(|link| usize::try_from(link.0).unwrap() == id).map(|link| link.1).collect()
+		let id = u32::try_from(id).unwrap();
+		self.selectors.range(Link(id, 0)..=Link(id, u16::MAX)).map(|(link, _)| link.1).collect()
 	}
 
-	/// The branches that the selectors live after the node at `position` select. A live selector is
-	/// computed by then and still decides a later match or leaves the region.
-	fn key<'value, D: Domain>(
-		&self,
-		domain: &D,
-		position: usize,
-		value: impl Fn(Link) -> &'value D::Value,
-	) -> Vec<Option<usize>>
-	where
-		D::Value: 'value,
-	{
-		self.links
-			.iter()
-			.filter(|&(link, &last)| self.positions[usize::try_from(link.0).unwrap()] <= position && last > position)
-			.map(|(&link, _)| domain.selected(value(link)))
-			.collect()
+	/// The values of the selectors live after the node at `position`, or nothing for paths that do
+	/// not go on. A live selector is computed by then and is still used after.
+	fn key<D: Domain>(&self, position: usize, partition: &Partition<D>) -> Option<Vec<D::Value>> {
+		partition.live.then(|| {
+			self.selectors
+				.iter()
+				.filter(|&(link, &last)| self.positions[usize::try_from(link.0).unwrap()] <= position && last > position)
+				.map(|(&link, _)| partition.values.value(link).clone())
+				.collect()
+		})
 	}
 }
 
@@ -578,23 +570,24 @@ fn merge<T: Lattice, K: PartialEq>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<
 	merged.into_iter().map(|(_, item)| item).collect()
 }
 
-/// The items in reachable states, or all of them when none is reachable.
-fn reachable<D: Domain, T>(domain: &D, mut items: Vec<T>, state: impl Fn(&T) -> &D::State) -> Vec<T> {
-	if items.iter().any(|item| domain.reachable(state(item))) {
-		items.retain(|item| domain.reachable(state(item)));
+/// Joins the live partitions when there are more than [`MAX_PARTITIONS`].
+fn bounded<D: Domain>(partitions: Vec<Partition<D>>) -> Vec<Partition<D>> {
+	if partitions.iter().filter(|partition| partition.live).count() <= MAX_PARTITIONS {
+		return partitions;
 	}
-	items
+	merge(partitions, |partition| partition.live)
 }
 
 /// A loop body's exit without the continuation condition at its end, and the condition.
-fn continuation<D: Domain>((mut values, state): Exit<D>) -> (Exit<D>, D::Value) {
-	let condition = values.pop().expect("a loop body's results end with its continuation condition");
-	((values, state), condition)
+fn continuation<D: Domain>(mut exit: Exit<D>) -> (Exit<D>, D::Value) {
+	let condition = exit.values.pop().expect("a loop body's results end with its continuation condition");
+	(exit, condition)
 }
 
-/// The join of the exits of every partition.
-fn joined<D: Domain>(exits: Vec<Exit<D>>) -> Exit<D> {
-	exits.into_iter().reduce(|joined, exit| joined.join(&exit)).expect("a walk has a partition")
+/// What the paths that go on past a region give and the state they leave, if any path does.
+fn returned<D: Domain>(exits: Vec<Exit<D>>) -> Option<(Vec<D::Value>, D::State)> {
+	let exit = exits.into_iter().filter(|exit| exit.live).reduce(|joined, exit| joined.join(&exit))?;
+	Some((exit.values, exit.state))
 }
 
 /// The links the results boundary of the region with these nodes returns, and the continuation
@@ -619,150 +612,196 @@ impl<D: Domain> Walker<'_, D> {
 	fn summarize(&mut self, unit: usize) {
 		self.queue.remove(&unit);
 		self.active[unit] = true;
-		let caller_reads = std::mem::take(&mut self.reads);
+		let caller = core::mem::replace(&mut self.walk, Walk::new(unit));
 		let function = Arc::clone(&self.functions[unit]);
 		let guard = function.lock();
 		let arguments = D::Summary::arguments(self.domain, &function, argument_count(&guard.nodes));
-		let (results, after) = joined::<D>(self.region(&function, &guard.nodes, &arguments, D::Summary::entry_state(self.domain), &[]));
+		let exits = self.region(&function, &guard.nodes, &arguments, D::Summary::entry_state(self.domain), true, &[]);
 		drop(guard);
 		self.active[unit] = false;
-		let reads = std::mem::replace(&mut self.reads, caller_reads);
-		let summary = D::Summary::of(self.domain, results, after);
-		self.update(unit, &reads, Some(summary));
+		self.regions[unit] = core::mem::replace(&mut self.walk, caller).regions;
+		let summary = returned::<D>(exits).map(|(results, after)| D::Summary::of(self.domain, results, after));
+		self.update(unit, summary);
 	}
 
-	/// Records the summaries a unit applied, and widens its summary with a new one. The units that
-	/// applied the summary wait to be interpreted again if it changes.
-	fn update(&mut self, unit: usize, reads: &BTreeSet<usize>, summary: Option<D::Summary>) {
-		for &callee in reads {
-			self.dependents[callee].insert(unit);
-		}
+	/// Widens a unit's summary with a new one. The units that applied the summary wait to be
+	/// interpreted again if it changes.
+	fn update(&mut self, unit: usize, summary: Option<D::Summary>) {
 		let Some(summary) = summary else {
 			return;
 		};
-		let next = self.summaries[unit].widen(&summary, self.updates[unit]);
+		let next = match &self.summaries[unit] {
+			Some(known) => known.widen(&summary, self.updates[unit]),
+			None => summary,
+		};
 		self.updates[unit] += 1;
-		if self.summaries[unit] != next {
-			self.summaries[unit] = next;
+		if self.summaries[unit].as_ref() != Some(&next) {
+			self.summaries[unit] = Some(next);
 			self.queue.extend(self.dependents[unit].iter().copied());
 		}
 	}
 
-	fn root(&mut self, region: &Region, arguments: &[D::Value], state: D::State) -> Exit<D> {
-		joined::<D>(match region {
-			Region::Function(guard) => self.region(ArcMutexGuard::mutex(guard), &guard.nodes, arguments, state, &[]),
-			Region::Branch(guard) => self.region(ArcMutexGuard::mutex(guard), &guard.nodes, arguments, state, &[]),
+	fn root(&mut self, region: &Region, arguments: &[D::Value], state: D::State) -> Option<(Vec<D::Value>, D::State)> {
+		returned::<D>(match region {
+			Region::Function(guard) => self.region(ArcMutexGuard::mutex(guard), &guard.nodes, arguments, state, true, &[]),
+			Region::Branch(guard) => self.region(ArcMutexGuard::mutex(guard), &guard.nodes, arguments, state, true, &[]),
 			Region::Repeat(guard) => self
-				.region(ArcMutexGuard::mutex(guard), &guard.nodes, arguments, state, &[])
+				.region(ArcMutexGuard::mutex(guard), &guard.nodes, arguments, state, true, &[])
 				.into_iter()
 				.map(|exit| continuation::<D>(exit).0)
 				.collect(),
 		})
 	}
 
-	/// Interprets the nodes of `region` and records their facts. Returns the values of its results
-	/// and the state they leave, once for each partition of its paths by the results at the `exits`
-	/// ports. A loop body's results end with its continuation condition, and its paths are
-	/// partitioned by it too.
+	/// The plan of the region at `region` with these nodes, keeping its paths apart by the results
+	/// at the `exits` ports.
+	fn plan(&mut self, region: usize, nodes: &[Node], exits: &[u16]) -> Arc<Plan> {
+		let key = (region, exits.to_vec());
+		if let Some(plan) = self.plans.get(&key) {
+			return Arc::clone(plan);
+		}
+		let plan = stacker::maybe_grow(0x1_0000, 0x10_0000, || {
+			let order = order(nodes);
+			let mut positions = vec![0; nodes.len()];
+			for (position, &id) in order.iter().enumerate() {
+				positions[id] = position;
+			}
+			let (sources, condition) = results_of(nodes);
+			let results: Vec<Link> = sources.iter().copied().chain(condition).collect();
+			let mut selectors: BTreeMap<Link, usize> = exits.iter().map(|&port| (results[usize::from(port)], usize::MAX)).collect();
+			selectors.extend(condition.map(|condition| (condition, usize::MAX)));
+			let mut plan = Plan { order, positions, results, selectors, arguments: Vec::new() };
+			for position in (0..plan.order.len()).rev() {
+				let id = plan.order[position];
+				let used = self.selecting(&nodes[id], &plan.ports(id));
+				for link in used {
+					plan.selectors.entry(link).or_insert(position);
+				}
+			}
+			plan.arguments = plan.ports(usize::try_from(Function::ARGUMENTS_ID).unwrap());
+			Arc::new(plan)
+		});
+		self.plans.insert(key, Arc::clone(&plan));
+		plan
+	}
+
+	/// The links that `node` uses whose values decide which branch a match takes in it or after it,
+	/// given that the outputs of `node` at the `selectors` ports do.
+	fn selecting(&mut self, node: &Node, selectors: &[u16]) -> Vec<Link> {
+		match node.shape() {
+			Shape::Match(matcher) => {
+				let matcher = matcher.lock();
+				let mut used = vec![matcher.condition];
+				for branch in &matcher.branches {
+					let guard = branch.lock();
+					let inner = self.plan(address(branch), &guard.nodes, selectors);
+					used.extend(inner.arguments.iter().map(|&port| matcher.arguments[usize::from(port)]));
+				}
+				used
+			}
+			Shape::Repeat(repeat) => {
+				let guard = repeat.lock();
+				let inner = self.plan(address(repeat), &guard.nodes, selectors);
+				inner.arguments.iter().map(|&port| guard.arguments[usize::from(port)]).collect()
+			}
+			_ if selectors.is_empty() => Vec::new(),
+			_ => {
+				let mut used = Vec::new();
+				node.for_each_outer(|link| used.push(link));
+				used
+			}
+		}
+	}
+
+	/// Interprets the nodes of `region` and records their facts. Returns its exits, one for each
+	/// partition of its paths by the results at the `exits` ports, and one for the paths that do not
+	/// go on. `live` is whether the paths into the region go on. A loop body's results end with its
+	/// continuation condition, and its paths are partitioned by it too.
 	fn region<T: 'static>(
 		&mut self,
 		region: &Arc<Mutex<T>>,
 		nodes: &[Node],
 		arguments: &[D::Value],
 		state: D::State,
+		live: bool,
 		exits: &[u16],
 	) -> Vec<Exit<D>> {
 		stacker::maybe_grow(0x1_0000, 0x10_0000, || {
-			let order = order(nodes);
-			let (sources, condition) = results_of(nodes);
-			let results: Vec<Link> = sources.iter().copied().chain(condition).collect();
-			let mut exits = exits.to_vec();
-			exits.extend(condition.map(|_| u16::try_from(sources.len()).unwrap()));
-			let selectors = Selectors::new(nodes, &order, &results, &exits);
-			let mut partitions = vec![(RegionFacts { values: vec![Vec::new(); nodes.len()] }, state)];
-			for (position, &id) in order.iter().enumerate() {
+			let plan = self.plan(address(region), nodes, exits);
+			let mut partitions = vec![Partition::<D> { values: RegionFacts { values: vec![Vec::new(); nodes.len()] }, state, live }];
+			for (position, &id) in plan.order.iter().enumerate() {
 				let node = &nodes[id];
 				if matches!(node.shape(), Shape::Match(_) | Shape::Repeat(_)) {
-					partitions = self.nested(node, id, position, &selectors, partitions);
+					partitions = self.nested(node, id, position, &plan, partitions);
 					continue;
 				}
-				for (facts, state) in &mut partitions {
-					facts.values[id] = self.plain(node, arguments, facts, state);
+				for partition in &mut partitions {
+					partition.values.values[id] = self.plain(node, arguments, partition);
 				}
 			}
-			let last = order.len() - 1;
-			let partitions = reachable(self.domain, partitions, |(_, state)| state);
-			let partitions = merge(partitions, |(facts, _)| selectors.key(self.domain, last, |link| facts.value(link)));
-			let exits = partitions.iter().map(|(facts, state)| (facts.values_of(&results), state.clone())).collect();
-			let facts = partitions.into_iter().map(|(facts, _)| facts).reduce(|joined, facts| joined.join(&facts)).expect("a walk has a partition");
-			let facts = match self.regions.get(&address(region)) {
-				Some(recorded) if self.joining => recorded.facts.join(&facts),
-				_ => facts,
+			let last = plan.order.len() - 1;
+			let partitions = merge(partitions, |partition| plan.key::<D>(last, partition));
+			let exits = partitions
+				.iter()
+				.map(|partition| Exit::<D> { values: partition.values.values_of(&plan.results), state: partition.state.clone(), live: partition.live })
+				.collect();
+			let facts = partitions.into_iter().map(|partition| partition.values).reduce(|joined, facts| joined.join(&facts)).expect("a walk has a partition");
+			let facts = match self.walk.regions.remove(&address(region)) {
+				Some(walked) => walked.facts.join(&facts),
+				None => facts,
 			};
 			let allocation: Weak<Mutex<T>> = Arc::downgrade(region);
-			self.regions.insert(address(region), Interpreted { _allocation: allocation, facts });
+			self.walk.regions.insert(address(region), Interpreted { _allocation: allocation, facts });
 			exits
 		})
 	}
 
-	/// The values of a node that is not a match or a loop.
-	fn plain(&mut self, node: &Node, arguments: &[D::Value], facts: &RegionFacts<D>, state: &mut D::State) -> Vec<D::Value> {
+	/// The values of a node that is not a match or a loop. The paths of the partition end at a trap
+	/// and at a call of a function that has not returned so far.
+	fn plain(&mut self, node: &Node, arguments: &[D::Value], partition: &mut Partition<D>) -> Vec<D::Value> {
 		match node.shape() {
 			Shape::BranchResults(_) | Shape::RepeatResults(_) => Vec::new(),
 			// A nested function's node is a value like any other. Its body is interpreted as a unit of
 			// its own.
-			Shape::Function(_) => self.transfer(node, facts, state),
+			Shape::Function(_) => self.transfer(node, &partition.values, &mut partition.state),
 			_ => match node {
 				Node::FunctionArguments(_) | Node::BranchArguments(_) | Node::RepeatArguments(_) => {
 					assert_eq!(usize::from(node.result_count()), arguments.len(), "a region gets one value per argument");
 					arguments.to_vec()
 				}
 				Node::FunctionResults(_) => Vec::new(),
-				Node::Identity(Identity { sources }) | Node::Fence(Fence { sources }) => facts.values_of(sources),
-				Node::Apply(apply) => self.call(apply, facts, state),
-				_ => self.transfer(node, facts, state),
+				Node::Identity(Identity { sources }) | Node::Fence(Fence { sources }) => partition.values.values_of(sources),
+				Node::Apply(apply) => self.call(apply, &partition.values, &mut partition.state).unwrap_or_else(|| {
+					partition.live = false;
+					vec![self.domain.top(); usize::from(apply.result_count)]
+				}),
+				Node::Trap => {
+					partition.live = false;
+					self.transfer(node, &partition.values, &mut partition.state)
+				}
+				_ => self.transfer(node, &partition.values, &mut partition.state),
 			},
 		}
 	}
 
 	/// Interprets the match or loop `node` at `position` in every partition, and partitions the
 	/// paths through it by the selectors live after it.
-	fn nested(
-		&mut self,
-		node: &Node,
-		id: usize,
-		position: usize,
-		selectors: &Selectors,
-		partitions: Vec<(RegionFacts<D>, D::State)>,
-	) -> Vec<(RegionFacts<D>, D::State)> {
-		let domain = self.domain;
-		let ports = selectors.ports(id);
-		let joining = self.joining;
+	fn nested(&mut self, node: &Node, id: usize, position: usize, plan: &Plan, partitions: Vec<Partition<D>>) -> Vec<Partition<D>> {
+		let ports = plan.ports(id);
 		let mut next = Vec::new();
-		for (index, (mut facts, state)) in partitions.into_iter().enumerate() {
-			self.joining = joining || index > 0;
+		for partition in partitions {
 			let exits = match node.shape() {
-				Shape::Match(matcher) => self.matcher(&matcher.lock(), &facts, state, &ports),
-				Shape::Repeat(repeat) => self.repeat(repeat, &facts, state, &ports),
+				Shape::Match(matcher) => self.matcher(&matcher.lock(), &partition, &ports),
+				Shape::Repeat(repeat) => self.repeat(repeat, &partition, &ports),
 				_ => unreachable!("only matches and loops are nested in a walk"),
 			};
-			let exits = reachable(domain, exits, |(_, state)| state);
-			let mut exits = merge(exits, |(outputs, _)| {
-				selectors.key(domain, position, |link| {
-					if usize::try_from(link.0).unwrap() == id { &outputs[usize::from(link.1)] } else { facts.value(link) }
-				})
-			});
-			let (outputs, state) = exits.pop().expect("a walk has a partition");
-			for (outputs, state) in exits {
-				let mut facts = facts.clone();
-				facts.values[id] = outputs;
-				next.push((facts, state));
+			for exit in exits {
+				let mut facts = partition.values.clone();
+				facts.values[id] = exit.values;
+				next.push(Partition::<D> { values: facts, state: exit.state, live: exit.live });
 			}
-			facts.values[id] = outputs;
-			next.push((facts, state));
 		}
-		self.joining = joining;
-		merge(next, |(facts, _)| selectors.key(domain, position, |link| facts.value(link)))
+		bounded::<D>(merge(next, |partition| plan.key::<D>(position, partition)))
 	}
 
 	fn transfer(&self, node: &Node, facts: &RegionFacts<D>, state: &mut D::State) -> Vec<D::Value> {
@@ -771,60 +810,67 @@ impl<D: Domain> Walker<'_, D> {
 		values
 	}
 
-	/// A call of a function interpreted in the tree applies the function's summary. The domain
-	/// handles any other call.
-	fn call(&mut self, apply: &Apply, facts: &RegionFacts<D>, state: &mut D::State) -> Vec<D::Value> {
+	/// A call of a function interpreted in the tree applies the function's summary, and gives
+	/// nothing while the function has not returned. The domain handles any other call.
+	fn call(&mut self, apply: &Apply, facts: &RegionFacts<D>, state: &mut D::State) -> Option<Vec<D::Value>> {
 		let unit = self.domain.callee(apply, facts).and_then(|function| self.units.get(&address(&function)).copied());
 		let values = match unit {
 			Some(unit) => {
 				if self.queue.contains(&unit) && self.active.get(unit) == Some(&false) {
 					stacker::maybe_grow(0x1_0000, 0x10_0000, || self.summarize(unit));
 				}
-				self.reads.insert(unit);
-				self.summaries[unit].apply(self.domain, apply, facts, state)
+				self.dependents[unit].insert(self.walk.unit);
+				self.summaries[unit].as_ref()?.apply(self.domain, apply, facts, state)
 			}
 			None => self.domain.apply(apply, facts, state),
 		};
 		assert_eq!(values.len(), usize::from(apply.result_count), "a call has a value per result");
-		values
+		Some(values)
 	}
 
-	fn matcher(&mut self, matcher: &Match, facts: &RegionFacts<D>, state: D::State, exits: &[u16]) -> Vec<Exit<D>> {
-		let arguments = facts.values_of(&matcher.arguments);
-		let selected = self.domain.selected(facts.value(matcher.condition)).and_then(|index| matcher.branches.get(index));
+	fn matcher(&mut self, matcher: &Match, partition: &Partition<D>, exits: &[u16]) -> Vec<Exit<D>> {
+		let arguments = partition.values.values_of(&matcher.arguments);
+		let selected = self.domain.selected(partition.values.value(matcher.condition)).and_then(|index| matcher.branches.get(index));
 		let mut walked = Vec::new();
 		for branch in selected.map_or(matcher.branches.as_slice(), core::slice::from_ref) {
 			let guard = branch.lock();
-			walked.extend(self.region(branch, &guard.nodes, &arguments, state.clone(), exits));
+			walked.extend(self.region(branch, &guard.nodes, &arguments, partition.state.clone(), partition.live, exits));
 		}
 		walked
 	}
 
-	/// The paths that leave the loop in the round of its body at the fixpoint. When every path
-	/// repeats, the state after the loop is unreachable.
-	fn repeat(&mut self, repeat: &Arc<Mutex<Repeat>>, facts: &RegionFacts<D>, state: D::State, exits: &[u16]) -> Vec<Exit<D>> {
+	/// The paths that leave the loop in the round of its body at the fixpoint, and those that end in
+	/// it. When no path leaves, it gives the join of every path through the body as paths that end.
+	fn repeat(&mut self, repeat: &Arc<Mutex<Repeat>>, partition: &Partition<D>, exits: &[u16]) -> Vec<Exit<D>> {
 		let guard = repeat.lock();
-		let mut entry = (facts.values_of(&guard.arguments), state);
+		let mut entry = (partition.values.values_of(&guard.arguments), partition.state.clone());
 		let mut round = 0;
 		loop {
 			let walked: Vec<(Exit<D>, Option<usize>)> = self
-				.region(repeat, &guard.nodes, &entry.0, entry.1.clone(), exits)
+				.region(repeat, &guard.nodes, &entry.0, entry.1.clone(), partition.live, exits)
 				.into_iter()
 				.map(|exit| {
 					let (exit, condition) = continuation::<D>(exit);
 					(exit, self.domain.selected(&condition))
 				})
 				.collect();
-			let repeating: Vec<Exit<D>> = walked.iter().filter(|(_, selected)| *selected != Some(0)).map(|(exit, _)| exit.clone()).collect();
-			let next = if repeating.is_empty() { entry.clone() } else { entry.widen(&joined::<D>(repeating), round) };
+			let repeating = walked
+				.iter()
+				.filter(|(exit, selected)| exit.live && *selected != Some(0))
+				.map(|(exit, _)| (exit.values.clone(), exit.state.clone()))
+				.reduce(|joined, repeating| joined.join(&repeating));
+			let next = repeating.map_or_else(|| entry.clone(), |repeating| entry.widen(&repeating, round));
 			if next == entry {
-				let leaving: Vec<Exit<D>> = walked.iter().filter(|(_, selected)| selected.is_none_or(|index| index == 0)).map(|(exit, _)| exit.clone()).collect();
-				if !leaving.is_empty() {
+				let leaving: Vec<Exit<D>> = walked
+					.iter()
+					.filter(|(exit, selected)| !exit.live || selected.is_none_or(|index| index == 0))
+					.map(|(exit, _)| exit.clone())
+					.collect();
+				if leaving.iter().any(|exit| exit.live) {
 					return leaving;
 				}
-				let (values, mut state) = joined::<D>(walked.into_iter().map(|(exit, _)| exit).collect());
-				self.domain.unreachable(&mut state);
-				return vec![(values, state)];
+				let every = walked.into_iter().map(|(exit, _)| exit).reduce(|joined, exit| joined.join(&exit)).expect("a walk has a partition");
+				return vec![Exit::<D> { live: false, ..every }];
 			}
 			entry = next;
 			round += 1;
@@ -1004,7 +1050,6 @@ mod tests {
 	/// `Effects::functions`.
 	#[derive(Clone, PartialEq, Eq, Debug)]
 	enum Flat {
-		Bottom,
 		Constant(i32),
 		Function(usize),
 		Top,
@@ -1013,41 +1058,23 @@ mod tests {
 	impl Lattice for Flat {
 		fn join(&self, other: &Self) -> Self {
 			match (self, other) {
-				(Self::Bottom, value) | (value, Self::Bottom) => value.clone(),
 				(value, other) if value == other => value.clone(),
 				_ => Self::Top,
 			}
 		}
 	}
 
-	/// The cell writes since the start of the function.
+	/// At most this many cell writes since the start of the function.
 	#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-	enum Writes {
-		/// No path gets here.
-		Unreached,
-		AtMost(u32),
-	}
-
-	impl Writes {
-		fn add(self, writes: u32) -> Self {
-			match self {
-				Self::Unreached => Self::Unreached,
-				Self::AtMost(done) => Self::AtMost(done.saturating_add(writes)),
-			}
-		}
-	}
+	struct Writes(u32);
 
 	impl Lattice for Writes {
 		fn join(&self, other: &Self) -> Self {
-			match (*self, *other) {
-				(Self::Unreached, writes) | (writes, Self::Unreached) => writes,
-				(Self::AtMost(one), Self::AtMost(other)) => Self::AtMost(one.max(other)),
-			}
+			Self(self.0.max(other.0))
 		}
 
 		fn widen(&self, next: &Self, round: u32) -> Self {
-			let joined = self.join(next);
-			if round >= 2 && joined != *self { Self::AtMost(u32::MAX) } else { joined }
+			if round >= 2 && next.0 > self.0 { Self(u32::MAX) } else { self.join(next) }
 		}
 	}
 
@@ -1070,12 +1097,8 @@ mod tests {
 
 	/// A call adds its callee's writes to the caller's.
 	impl Summary<Effects> for Effect {
-		fn pending(_: &Effects, results: usize) -> Self {
-			Self { results: vec![Flat::Bottom; results], writes: Writes::Unreached }
-		}
-
 		fn entry_state(_: &Effects) -> Writes {
-			Writes::AtMost(0)
+			Writes(0)
 		}
 
 		fn of(_: &Effects, results: Vec<Flat>, writes: Writes) -> Self {
@@ -1083,10 +1106,7 @@ mod tests {
 		}
 
 		fn apply(&self, _: &Effects, _: &Apply, _: &RegionFacts<Effects>, state: &mut Writes) -> Vec<Flat> {
-			*state = match self.writes {
-				Writes::Unreached => Writes::Unreached,
-				Writes::AtMost(writes) => state.add(writes),
-			};
+			state.0 = state.0.saturating_add(self.writes.0);
 			self.results.clone()
 		}
 	}
@@ -1122,20 +1142,12 @@ mod tests {
 		}
 
 		fn top_state(&self) -> Writes {
-			Writes::AtMost(u32::MAX)
+			Writes(u32::MAX)
 		}
 
 		fn selected(&self, condition: &Flat) -> Option<usize> {
 			let &Flat::Constant(value) = condition else { return None };
 			usize::try_from(value).ok()
-		}
-
-		fn reachable(&self, state: &Writes) -> bool {
-			*state != Writes::Unreached
-		}
-
-		fn unreachable(&self, state: &mut Writes) {
-			*state = Writes::Unreached;
 		}
 
 		fn transfer(&self, node: &Node, _: &RegionFacts<Self>, state: &mut Writes) -> Vec<Flat> {
@@ -1146,7 +1158,7 @@ mod tests {
 				}
 				Node::MutableSet(_) => {
 					self.transferred_writes.fetch_add(1, Ordering::Relaxed);
-					*state = state.add(1);
+					state.0 = state.0.saturating_add(1);
 					vec![Flat::Top]
 				}
 				_ => vec![Flat::Top; usize::from(node.result_count())],
@@ -1187,7 +1199,7 @@ mod tests {
 		let interpretation = interpret(&domain, &root);
 		let caller = interpretation.summary(domain.function("caller")).unwrap();
 		assert_eq!(caller.results, [Flat::Constant(7)]);
-		assert_eq!(caller.writes, Writes::AtMost(2));
+		assert_eq!(caller.writes, Writes(2));
 	}
 
 	#[test]
@@ -1210,7 +1222,7 @@ mod tests {
 		let domain = Effects::new(&root, &["caller", "middle", "leaf"]);
 		let interpretation = interpret(&domain, &root);
 		let caller = interpretation.summary(domain.function("caller")).unwrap();
-		assert_eq!((caller.results.as_slice(), caller.writes), ([Flat::Constant(7)].as_slice(), Writes::AtMost(3)));
+		assert_eq!((caller.results.as_slice(), caller.writes), ([Flat::Constant(7)].as_slice(), Writes(3)));
 		assert_eq!(domain.transferred_writes.load(Ordering::Relaxed), 3, "each function is interpreted once");
 	}
 
@@ -1239,7 +1251,7 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["chosen"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("chosen")).unwrap().writes, Writes::AtMost(1));
+		assert_eq!(interpretation.summary(domain.function("chosen")).unwrap().writes, Writes(1));
 	}
 
 	/// Adds a match on `condition` whose branch `i` writes `writes[i]` times and returns `i`.
@@ -1282,8 +1294,122 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["along", "through"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("along")).unwrap().writes, Writes::AtMost(2));
-		assert_eq!(interpretation.summary(domain.function("through")).unwrap().writes, Writes::AtMost(2));
+		assert_eq!(interpretation.summary(domain.function("along")).unwrap().writes, Writes(2));
+		assert_eq!(interpretation.summary(domain.function("through")).unwrap().writes, Writes(2));
+	}
+
+	#[test]
+	fn a_selector_is_kept_apart_through_what_it_computes_and_where_it_is_passed() {
+		let root = Function::create(0, |nodes, _| {
+			let computed = Function::add_into(nodes, 1, |nodes, arguments| {
+				let selector = select(nodes, Link(arguments, 0), [2, 0]);
+				let identity = Identity::add_into(nodes, [selector].into_iter().collect());
+				let _ = select(nodes, Link(identity, 0), [0, 2]);
+				Vec::new()
+			});
+			let passed = Function::add_into(nodes, 2, |nodes, arguments| {
+				let selector = select(nodes, Link(arguments, 0), [2, 0]);
+				let _ = Match::add_if_into(
+					nodes,
+					vec![selector],
+					Link(arguments, 1),
+					|nodes, inside| vec![select(nodes, Link(inside, 0), [0, 2])],
+					|nodes, inside| vec![select(nodes, Link(inside, 0), [0, 2])],
+				);
+				Vec::new()
+			});
+			vec![computed, passed]
+		});
+		let domain = Effects::new(&root, &["computed", "passed"]);
+		let interpretation = interpret(&domain, &root);
+		assert_eq!(interpretation.summary(domain.function("computed")).unwrap().writes, Writes(2));
+		assert_eq!(interpretation.summary(domain.function("passed")).unwrap().writes, Writes(2));
+	}
+
+	#[test]
+	fn a_walk_keeps_a_bounded_number_of_partitions() {
+		const SELECTORS: u16 = 12;
+		let root = Function::create(0, |nodes, _| {
+			let many = Function::add_into(nodes, SELECTORS.into(), |nodes, arguments| {
+				let selectors: Vec<Link> = (0..SELECTORS).map(|port| select(nodes, Link(arguments, port), [0, 0])).collect();
+				for selector in selectors {
+					let _ = select(nodes, selector, [1, 1]);
+				}
+				Vec::new()
+			});
+			vec![many]
+		});
+		let domain = Effects::new(&root, &["many"]);
+		let interpretation = interpret(&domain, &root);
+		assert_eq!(interpretation.summary(domain.function("many")).unwrap().writes, Writes(SELECTORS.into()));
+		let bound = 2 * u32::from(SELECTORS) * u32::try_from(super::MAX_PARTITIONS).unwrap();
+		assert!(domain.transferred_writes.load(Ordering::Relaxed) <= bound);
+	}
+
+	#[test]
+	fn a_path_ends_at_a_trap() {
+		let root = Function::create(0, |nodes, _| {
+			let guarded = Function::add_into(nodes, 1, |nodes, arguments| {
+				let matcher = Match::add_if_into(
+					nodes,
+					Vec::new(),
+					Link(arguments, 0),
+					|nodes, _| vec![Node::add_i32_into(nodes, 7)],
+					|nodes, _| {
+						write(nodes);
+						vec![Node::add_trap_into(nodes)]
+					},
+				);
+				vec![Link(matcher, 0)]
+			});
+			let trapping = Function::add_into(nodes, 0, |nodes, _| vec![Node::add_trap_into(nodes)]);
+			vec![guarded, trapping]
+		});
+		let domain = Effects::new(&root, &["guarded", "trapping"]);
+		let interpretation = interpret(&domain, &root);
+		let guarded = interpretation.summary(domain.function("guarded")).unwrap();
+		assert_eq!((guarded.results.as_slice(), guarded.writes), ([Flat::Constant(7)].as_slice(), Writes(0)));
+		assert!(interpretation.summary(domain.function("trapping")).is_none());
+	}
+
+	#[test]
+	fn a_function_is_interpreted_again_when_a_summary_it_applied_changes_during_its_walk() {
+		let root = Function::create(0, |nodes, _| {
+			// `first` applies the summary of `outer` before its call of `inner` changes it.
+			let first = Function::add_into(nodes, 1, |nodes, arguments| {
+				let early = call(nodes, "outer", vec![Link(arguments, 0)]);
+				let _ = call(nodes, "inner", vec![Link(arguments, 0)]);
+				let _ = call(nodes, "outer", vec![Link(arguments, 0)]);
+				vec![early]
+			});
+			let outer = Function::add_into(nodes, 1, |nodes, arguments| {
+				let matcher = Match::add_if_into(
+					nodes,
+					vec![Link(arguments, 0)],
+					Link(arguments, 0),
+					|nodes, _| vec![Node::add_i32_into(nodes, 5)],
+					|nodes, inside| vec![call(nodes, "inner", vec![Link(inside, 0)])],
+				);
+				vec![Link(matcher, 0)]
+			});
+			let inner = Function::add_into(nodes, 1, |nodes, arguments| {
+				let matcher = Match::add_if_into(
+					nodes,
+					vec![Link(arguments, 0)],
+					Link(arguments, 0),
+					|nodes, _| vec![Node::add_i32_into(nodes, 5)],
+					|nodes, inside| {
+						let _ = call(nodes, "outer", vec![Link(inside, 0)]);
+						vec![Node::add_i32_into(nodes, 6)]
+					},
+				);
+				vec![Link(matcher, 0)]
+			});
+			vec![first, outer, inner]
+		});
+		let domain = Effects::new(&root, &["first", "outer", "inner"]);
+		let interpretation = interpret(&domain, &root);
+		assert_eq!(interpretation.summary(domain.function("first")).unwrap().results, [Flat::Top]);
 	}
 
 	#[test]
@@ -1334,7 +1460,7 @@ mod tests {
 		let domain = Effects::new(&root, &["stuck"]);
 		let interpretation = interpret(&domain, &root);
 		let summary = interpretation.summary(domain.function("stuck")).unwrap();
-		assert_eq!((summary.results.as_slice(), summary.writes), ([Flat::Constant(7)].as_slice(), Writes::AtMost(0)));
+		assert_eq!((summary.results.as_slice(), summary.writes), ([Flat::Constant(7)].as_slice(), Writes(0)));
 	}
 
 	#[test]
@@ -1369,12 +1495,12 @@ mod tests {
 		});
 		let domain = Effects::new(&root, &["branchy", "looping"]);
 		let interpretation = interpret(&domain, &root);
-		assert_eq!(interpretation.summary(domain.function("branchy")).unwrap().writes, Writes::AtMost(3));
-		assert_eq!(interpretation.summary(domain.function("looping")).unwrap().writes, Writes::Unreached);
+		assert_eq!(interpretation.summary(domain.function("branchy")).unwrap().writes, Writes(3));
+		assert!(interpretation.summary(domain.function("looping")).is_none());
 	}
 
 	#[test]
-	fn a_recursive_call_starts_pending() {
+	fn a_recursive_call_ends_its_path_until_the_function_returns() {
 		let root = Function::create(0, |nodes, _| {
 			let recursive = Function::add_into(nodes, 1, |nodes, arguments| {
 				let matcher = Match::add_if_into(
@@ -1395,14 +1521,13 @@ mod tests {
 		let interpretation = interpret(&domain, &root);
 		let summary = interpretation.summary(domain.function("recursive")).unwrap();
 		assert_eq!(summary.results, [Flat::Constant(1)]);
-		assert_eq!(summary.writes, Writes::AtMost(u32::MAX));
+		assert_eq!(summary.writes, Writes(u32::MAX));
 	}
 
 	/// A constant, an argument of the function being summarized, a function named by an import, or
 	/// none of them. A function is its position in `Relations::functions`.
 	#[derive(Clone, PartialEq, Eq, Debug)]
 	enum Symbolic {
-		Bottom,
 		Constant(i32),
 		Argument(usize),
 		Function(usize),
@@ -1412,7 +1537,6 @@ mod tests {
 	impl Lattice for Symbolic {
 		fn join(&self, other: &Self) -> Self {
 			match (self, other) {
-				(Self::Bottom, value) | (value, Self::Bottom) => value.clone(),
 				(value, other) if value == other => value.clone(),
 				_ => Self::Top,
 			}
@@ -1433,10 +1557,6 @@ mod tests {
 	impl Summary<Relations> for Returns {
 		fn arguments(_: &Relations, _: &Arc<Mutex<Function>>, count: usize) -> Vec<Symbolic> {
 			(0..count).map(Symbolic::Argument).collect()
-		}
-
-		fn pending(_: &Relations, results: usize) -> Self {
-			Self(vec![Symbolic::Bottom; results])
 		}
 
 		fn entry_state(_: &Relations) {}
@@ -1520,7 +1640,7 @@ mod tests {
 		assert_eq!(followed.function(&root).unwrap().value(root.lock().results().sources[1]), &Flat::Constant(7));
 
 		let region = Region::Function(Mutex::lock_arc(&root));
-		let local = interpret_local(&domain, &region, &[], &Writes::AtMost(0));
+		let local = interpret_local(&domain, &region, &[], &Writes(0));
 		assert!(local.function(domain.function("leaf")).is_none());
 		let Node::FunctionResults(results) = &region.nodes()[region.roots().1 as usize] else { unreachable!() };
 		let facts = local.region(&region).unwrap();
