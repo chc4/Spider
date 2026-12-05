@@ -184,7 +184,7 @@ fn index(link: Link) -> usize {
 
 /// The bits of output `port` of a node that is neither a region nor a pass-through, from the bits
 /// `of` gives the values it uses.
-pub(crate) fn operation(node: &Node, port: u16, mut of: impl FnMut(Link) -> Bits) -> Bits {
+pub fn operation(node: &Node, port: u16, mut of: impl FnMut(Link) -> Bits) -> Bits {
 	match node {
 		&Node::I32(value) => Bits::constant(value.cast_unsigned()),
 		Node::MemoryLoad(load) if port == 0 => match load.kind {
@@ -192,6 +192,10 @@ pub(crate) fn operation(node: &Node, port: u16, mut of: impl FnMut(Link) -> Bits
 			LoadType::I32_U16 => Bits { must0: 0xffff, must1: 0 },
 			_ => Bits::TOP,
 		},
+		Node::IntegerCompareOperation(compare) if compare.kind == Type::I32 => {
+			decided(compare.operator, of(compare.lhs), of(compare.rhs))
+				.map_or(Bits { must0: 1, must1: 0 }, |result| Bits::constant(u32::from(result)))
+		}
 		Node::IntegerCompareOperation(_) => Bits { must0: 1, must1: 0 },
 		Node::IntegerUnaryOperation(operation) if operation.kind == Type::I32 => Bits { must0: cover(32), must1: 0 },
 		Node::IntegerBinaryOperation(operation) if operation.kind == Type::I32 => {
@@ -468,8 +472,11 @@ enum Rewrite {
 
 #[cfg(test)]
 mod tests {
-	use super::{Bits, binary, decided};
-	use ir_graph::operation::integer::{BinaryOperator, CompareOperator};
+	use super::{Bits, binary, decided, operation};
+	use ir_graph::{
+		Link, Node,
+		operation::integer::{BinaryOperator, CompareOperation, CompareOperator, Type},
+	};
 
 	/// every value the bits stand for (for small masks)
 	fn values(bits: Bits) -> Vec<u32> {
@@ -588,5 +595,17 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn a_comparison_its_operands_decide_is_a_constant() {
+		let compare = |operator| {
+			Node::IntegerCompareOperation(CompareOperation { lhs: Link(0, 0), rhs: Link(1, 0), kind: Type::I32, operator })
+		};
+		let operands = |link: Link| if link.0 == 0 { Bits { must0: 0xff, must1: 1 } } else { Bits::constant(0) };
+		assert_eq!(operation(&compare(CompareOperator::NotEqual), 0, operands), Bits::constant(1));
+		assert_eq!(operation(&compare(CompareOperator::Equal), 0, operands), Bits::constant(0));
+		let undecided = |link: Link| if link.0 == 0 { Bits { must0: 0xff, must1: 0 } } else { Bits::constant(0) };
+		assert_eq!(operation(&compare(CompareOperator::NotEqual), 0, undecided), Bits { must0: 1, must1: 0 });
 	}
 }
