@@ -11,7 +11,10 @@ use core::fmt;
 
 use parking_lot::Mutex;
 
-use control_flow_graph::ControlFlowGraph;
+use control_flow_graph::{
+	ControlFlowGraph,
+	instruction::{Reference, ReferenceType},
+};
 use control_flow_lifter::{
 	Arity, EnvironmentPlan, ExportKind, ExportPlan, FunctionBodies, ImportKind, ImportPlan,
 	LocalKind, ModuleLifter,
@@ -45,7 +48,7 @@ pub struct Varnode {
 }
 
 /// The function a call transfers to.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Callee {
 	/// The defined function of this index.
 	Function(usize),
@@ -193,6 +196,67 @@ pub struct Lifted {
 	pub root: Arc<Mutex<Region>>,
 	/// The regions of the defined functions, by index.
 	pub functions: Vec<Arc<Mutex<Region>>>,
+	/// The module's function imports, by index.
+	pub imports: Vec<Import>,
+	/// What the closure of each defined function captures, by the function's index. Field `k + 1`
+	/// of a function's closure holds its capture `k`.
+	pub captures: Vec<Vec<Captured>>,
+}
+
+/// What a closure captures.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Captured {
+	/// The cell holding the function a call of this callee calls.
+	Function(Callee),
+	/// The module's memory.
+	Memory,
+}
+
+/// A value of the module's environment, which a function reaches through its closure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Entity {
+	/// The closure of the defined function of this index.
+	Closure(usize),
+	/// The code of the defined function of this index.
+	Code(usize),
+	/// The imported function of this index.
+	Import(usize),
+	/// The code of the imported function of this index.
+	ImportCode(usize),
+	/// The cell holding the function a call of this callee calls.
+	Slot(Callee),
+	/// The module's memory, or a part of it.
+	Memory,
+}
+
+impl Entity {
+	/// What field `field` of the entity holds, or `None` when it is not an entity. `captures` are
+	/// those of [`Lifted::captures`].
+	#[must_use]
+	pub fn extract(self, captures: &[Vec<Captured>], field: u32) -> Option<Entity> {
+		let field = usize::try_from(field).ok()?;
+		match (self, field) {
+			(Entity::Closure(function), 0) => Some(Entity::Code(function)),
+			(Entity::Closure(function), field) => Some(match captures[function][field - 1] {
+				Captured::Function(callee) => Entity::Slot(callee),
+				Captured::Memory => Entity::Memory,
+			}),
+			(Entity::Import(import), 0) => Some(Entity::ImportCode(import)),
+			(Entity::Memory, _) => Some(Entity::Memory),
+			_ => None,
+		}
+	}
+
+	/// What the entity holds, when it is a cell.
+	#[must_use]
+	pub const fn get(self) -> Option<Entity> {
+		match self {
+			Entity::Slot(Callee::Function(function)) => Some(Entity::Closure(function)),
+			Entity::Slot(Callee::Import(import)) => Some(Entity::Import(import)),
+			Entity::Memory => Some(Entity::Memory),
+			_ => None,
+		}
+	}
 }
 
 struct Bodies {
@@ -264,9 +328,27 @@ impl Module {
 		let mut lifter = ModuleLifter::new();
 		let root = lifter.run(&environment, &mut bodies);
 
+		let captured = |reference: &Reference| match reference.kind {
+			ReferenceType::Function => {
+				let index = usize::from(reference.id);
+				Captured::Function(match index.checked_sub(self.imports.len()) {
+					Some(defined) => Callee::Function(defined),
+					None => Callee::Import(index),
+				})
+			}
+			ReferenceType::Memory => Captured::Memory,
+			_ => unreachable!("the environment of a p-code module holds only functions and a memory"),
+		};
+
 		Ok(Lifted {
 			root,
 			functions: lifter.functions().to_vec(),
+			imports: self.imports.clone(),
+			captures: lifter
+				.captures()
+				.iter()
+				.map(|references| references.iter().map(captured).collect())
+				.collect(),
 		})
 	}
 }

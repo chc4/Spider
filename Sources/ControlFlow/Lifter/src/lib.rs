@@ -5,6 +5,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::iter;
 
+use control_flow_graph::instruction::Reference;
 use list::resizable::Resizable;
 use parking_lot::Mutex;
 
@@ -87,6 +88,7 @@ pub struct ModuleLifter {
 	entities: Entities,
 	graph_builder: GraphBuilder,
 	defined: Vec<Arc<Mutex<Function>>>,
+	captures: Vec<Vec<Reference>>,
 }
 
 impl ModuleLifter {
@@ -98,6 +100,7 @@ impl ModuleLifter {
 			entities: Entities::new(),
 			graph_builder: GraphBuilder::new(),
 			defined: Vec::new(),
+			captures: Vec::new(),
 		}
 	}
 
@@ -105,6 +108,13 @@ impl ModuleLifter {
 	#[must_use]
 	pub fn functions(&self) -> &[Arc<Mutex<Function>>] {
 		&self.defined
+	}
+
+	/// What the closure of each function the last run defined captures, in the order of its
+	/// fields after the function's code.
+	#[must_use]
+	pub fn captures(&self) -> &[Vec<Reference>] {
+		&self.captures
 	}
 
 	fn create_import(&mut self, nodes: &mut Vec<Node>, import: &ImportPlan) {
@@ -216,6 +226,7 @@ impl ModuleLifter {
 		let import_count = self.entities.functions.len() - bodies.count();
 
 		self.defined.clear();
+		self.captures.clear();
 
 		for index in 0..bodies.count() {
 			let (function, region) =
@@ -223,6 +234,7 @@ impl ModuleLifter {
 					.build_function(nodes, bodies, index, &self.entities);
 
 			self.defined.push(region);
+			self.captures.push(self.function_lifter.captured());
 			let slot = self.entities.functions[import_count + index];
 
 			self.entities.functions[import_count + index] =

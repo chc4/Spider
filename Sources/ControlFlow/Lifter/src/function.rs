@@ -91,6 +91,12 @@ impl FunctionLifter {
 		}
 	}
 
+	/// What the closure of the function built last captures, in the order of its fields after
+	/// the function's code.
+	pub fn captured(&self) -> Vec<Reference> {
+		self.dependencies.iter().copied().filter(|reference| reference.kind != ReferenceType::Resource).collect()
+	}
+
 	fn structure(&mut self) {
 		self.compactor.run(&mut self.graph.basic_blocks, 0);
 

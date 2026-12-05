@@ -7,7 +7,9 @@ use parking_lot::Mutex;
 use ir_graph::{Node, region::Function as Region};
 use ir_passes::catalog::Optimizations;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
-use p_code_lifter::{Block, Exit, Function, Import, Module, Op, Operation, Space, Varnode};
+use p_code_lifter::{
+	Block, Callee, Captured, Exit, Function, Import, Module, Op, Operation, Space, Varnode,
+};
 
 const R0: Varnode = Varnode {
 	space: Space::Register,
@@ -453,4 +455,52 @@ fn memory_reads_what_was_stored_at_its_address() {
 		.collect();
 
 	assert_eq!(returned(&module(functions)), expected);
+}
+
+#[test]
+fn a_closure_captures_the_callees_and_the_memory_its_function_uses() {
+	let call = |callee| Op {
+		operation: Operation::Call(callee),
+		output: None,
+		inputs: Vec::new(),
+	};
+	let caller = Function {
+		name: "caller".into(),
+		blocks: vec![Block {
+			ops: vec![
+				call(Callee::Import(0)),
+				call(Callee::Function(1)),
+				Op {
+					operation: Operation::Load,
+					output: Some(R0),
+					inputs: vec![constant(0x0200_0100, 4)],
+				},
+			],
+			exit: Exit::Return,
+		}],
+	};
+	let leaf = Function {
+		name: "leaf".into(),
+		blocks: vec![returning(0)],
+	};
+	let module = Module {
+		imports: vec![Import {
+			namespace: "host".into(),
+			identifier: "f".into(),
+		}],
+		..module(vec![caller, leaf])
+	};
+	let lifted = module.lift().unwrap();
+
+	assert_eq!(
+		lifted.captures,
+		vec![
+			vec![
+				Captured::Function(Callee::Import(0)),
+				Captured::Function(Callee::Function(1)),
+				Captured::Memory,
+			],
+			Vec::new(),
+		]
+	);
 }
