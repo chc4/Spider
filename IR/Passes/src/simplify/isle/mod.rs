@@ -139,8 +139,7 @@ fn simplify(nodes: &mut Vec<Node>, optimizations: &Optimizations, identifier: u3
 				constructor_SimplifyConvert(context, link)
 			})
 		}
-		Node::IntegerWiden(_) => false,
-		Node::IntegerSignExtend(_) => {
+		Node::IntegerWiden(_) | Node::IntegerSignExtend(_) => {
 			simplify_single(nodes, optimizations, identifier, |context, link| {
 				constructor_SimplifyConvert(context, link)
 			})

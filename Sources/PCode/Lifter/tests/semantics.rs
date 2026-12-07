@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use ir_graph::{Node, region::Function as Region};
+use ir_graph::{Node, operation::Apply, region::Function as Region};
 use ir_passes::catalog::Optimizations;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 use p_code_lifter::{
@@ -34,7 +34,7 @@ fn unique(offset: u64, size: u8) -> Varnode {
 }
 
 fn mask(size: u8) -> u64 {
-	(1 << (u32::from(size) * 8)) - 1
+	u64::MAX >> (64 - u32::from(size) * 8)
 }
 
 fn signed(value: u64, size: u8) -> i64 {
@@ -111,6 +111,7 @@ fn reference(operation: Operation, inputs: &[(u64, u8)], output: u8) -> u64 {
 		Operation::IntZExt => a,
 		Operation::IntSExt => signed(a, size).cast_unsigned(),
 		Operation::IntNegate => !a,
+		Operation::LzCount => u64::from((a << (64 - width)).leading_zeros()).min(width),
 		Operation::Subpiece => a >> (b * 8),
 		Operation::BoolNegate => a ^ 1,
 		_ => unreachable!(),
@@ -123,16 +124,25 @@ struct Case {
 	operation: Operation,
 	inputs: Vec<(u64, u8)>,
 	output: u8,
+	/// The 4-byte piece of an 8-byte result the case returns.
+	piece: u64,
 }
 
 impl Case {
-	/// A function that applies the op and returns its result in r0.
+	/// What p-code defines the case to return.
+	fn expected(&self) -> u32 {
+		let value = reference(self.operation, &self.inputs, self.output) >> (self.piece * 8);
+
+		u32::try_from(value & mask(4)).unwrap()
+	}
+
+	/// A function that applies the op and returns its result, or the case's piece of it, in r0.
 	fn function(&self, name: &str) -> Function {
 		let result = unique(0x100, self.output);
-		let into_r0 = if self.output == 4 {
-			Operation::Copy
-		} else {
-			Operation::IntZExt
+		let (into_r0, inputs) = match self.output {
+			4 => (Operation::Copy, vec![result]),
+			8 => (Operation::Subpiece, vec![result, constant(self.piece, 4)]),
+			_ => (Operation::IntZExt, vec![result]),
 		};
 
 		Function {
@@ -151,7 +161,7 @@ impl Case {
 					Op {
 						operation: into_r0,
 						output: Some(R0),
-						inputs: vec![result],
+						inputs,
 					},
 				],
 				exit: Exit::Return,
@@ -183,7 +193,7 @@ fn cases() -> Vec<Case> {
 	use Operation as O;
 
 	let mut cases = Vec::new();
-	let sizes = [1, 2, 4];
+	let sizes = [1, 2, 4, 8];
 	let binary = [
 		O::IntAdd,
 		O::IntSub,
@@ -198,16 +208,19 @@ fn cases() -> Vec<Case> {
 		O::IntLess,
 		O::IntLessEqual,
 		O::IntSLess,
-		O::IntCarry,
-		O::IntSCarry,
-		O::IntSBorrow,
 	];
+	let overflow = [O::IntCarry, O::IntSCarry, O::IntSBorrow];
 	let mut push = |operation, inputs, output| {
-		cases.push(Case {
-			operation,
-			inputs,
-			output,
-		});
+		let pieces: &[u64] = if output == 8 { &[0, 4] } else { &[0] };
+
+		for &piece in pieces {
+			cases.push(Case {
+				operation,
+				inputs: Vec::clone(&inputs),
+				output,
+				piece,
+			});
+		}
 	};
 
 	for size in sizes {
@@ -222,6 +235,10 @@ fn cases() -> Vec<Case> {
 				for operation in compare {
 					push(operation, vec![(a, size), (b, size)], 1);
 				}
+
+				for operation in overflow.into_iter().filter(|_| size <= 4) {
+					push(operation, vec![(a, size), (b, size)], 1);
+				}
 			}
 
 			for amount in [0, 1, width - 1, width, width + 1, 200] {
@@ -230,7 +247,10 @@ fn cases() -> Vec<Case> {
 				}
 			}
 
-			push(O::IntNegate, vec![(a, size)], size);
+			if size <= 4 {
+				push(O::IntNegate, vec![(a, size)], size);
+				push(O::LzCount, vec![(a, size)], 4);
+			}
 
 			for output in sizes.into_iter().filter(|&output| output > size) {
 				push(O::IntZExt, vec![(a, size)], output);
@@ -268,13 +288,12 @@ fn every_op_computes_what_p_code_defines() {
 		.into_iter()
 		.zip(&cases)
 		.filter_map(|(got, case)| {
-			let expected =
-				u32::try_from(reference(case.operation, &case.inputs, case.output)).unwrap();
+			let expected = case.expected();
 
 			(got != Some(expected)).then(|| {
 				format!(
-					"{:?} {:x?} -> {} bytes: expected {expected:#x}, got {got:x?}",
-					case.operation, case.inputs, case.output
+					"{:?} {:x?} -> {} bytes at {}: expected {expected:#x}, got {got:x?}",
+					case.operation, case.inputs, case.output, case.piece
 				)
 			})
 		})
@@ -360,13 +379,13 @@ fn exits_go_to_the_blocks_they_select() {
 }
 
 #[test]
-fn wider_values_than_four_bytes_are_refused() {
+fn wider_values_than_eight_bytes_are_refused() {
 	let wide = Function {
 		name: "wide".into(),
 		blocks: vec![Block {
 			ops: vec![Op {
 				operation: Operation::IntZExt,
-				output: Some(unique(0, 8)),
+				output: Some(unique(0, 16)),
 				inputs: vec![R0],
 			}],
 			exit: Exit::Return,
@@ -374,6 +393,88 @@ fn wider_values_than_four_bytes_are_refused() {
 	};
 
 	assert!(module(vec![wide]).lift().is_err());
+}
+
+#[test]
+fn an_eight_byte_read_of_memory_is_refused() {
+	let read = Function {
+		name: "read".into(),
+		blocks: vec![Block {
+			ops: vec![Op {
+				operation: Operation::Copy,
+				output: Some(unique(0, 8)),
+				inputs: vec![Varnode {
+					space: Space::Memory,
+					offset: 0x0200_0100,
+					size: 8,
+				}],
+			}],
+			exit: Exit::Return,
+		}],
+	};
+
+	assert!(module(vec![read]).lift().is_err());
+}
+
+#[test]
+fn a_user_defined_op_calls_its_import_with_its_inputs() {
+	let user = Function {
+		name: "user".into(),
+		blocks: vec![Block {
+			ops: vec![
+				Op {
+					operation: Operation::CallOther(0),
+					output: Some(unique(0, 1)),
+					inputs: vec![constant(7, 4), constant(0x1ff, 1)],
+				},
+				Op {
+					operation: Operation::IntZExt,
+					output: Some(R0),
+					inputs: vec![unique(0, 1)],
+				},
+			],
+			exit: Exit::Return,
+		}],
+	};
+	let module = Module {
+		imports: vec![Import {
+			namespace: "user".into(),
+			identifier: "op".into(),
+		}],
+		..module(vec![user])
+	};
+	let lifted = module.lift().unwrap();
+	let configuration = OptimizationConfiguration::with_maximum_rounds(Optimizations::all());
+
+	Optimizer::new().run(&lifted.root, &configuration, &mut |_, _| false);
+
+	assert!(constant_result(&lifted.functions[0]).is_none());
+
+	let function = lifted.functions[0].lock();
+	let node = |link: ir_graph::Link| &function.nodes[usize::try_from(link.0).unwrap()];
+	let applies: Vec<&Apply> = function
+		.nodes
+		.iter()
+		.filter_map(|node| match node {
+			Node::Apply(apply) => Some(apply),
+			_ => None,
+		})
+		.collect();
+	let [apply] = applies.as_slice() else {
+		panic!("{} calls", applies.len());
+	};
+	// A lifted call passes the closure first and the state last.
+	let arguments: Vec<Option<i32>> = apply.arguments[1..apply.arguments.len() - 1]
+		.iter()
+		.map(|&link| match node(link) {
+			&Node::I32(value) => Some(value),
+			_ => None,
+		})
+		.collect();
+
+	assert_eq!(arguments, [Some(7), Some(0xff)]);
+	// The call gives the op's output, then the state.
+	assert_eq!(apply.result_count, 2);
 }
 
 #[test]

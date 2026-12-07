@@ -9,7 +9,7 @@ use alloc::collections::BTreeMap;
 use control_flow_builder::{CodeBuilder, SCRATCH};
 use control_flow_graph::{
 	ControlFlowGraph,
-	instruction::{LoadType, Location, Name, StoreType, integer},
+	instruction::{ExtendType, LoadType, Location, Name, StoreType, integer},
 };
 use control_flow_lifter::LocalKind;
 
@@ -18,11 +18,17 @@ use super::{Callee, Error, Exit, Module, Op, Operation, Space, Varnode};
 /// The memory's index among the module's memories.
 const MEMORY: u16 = 0;
 
-/// The registers an op may use for its constants and intermediate values.
+/// The 32-bit registers an op may use for its constants and intermediate values.
 const TEMPORARIES: u16 = 12;
 
-/// The sizes of the values the lowering handles.
+/// The 64-bit registers an op may use for its constants and intermediate values.
+const WIDE_TEMPORARIES: u16 = 4;
+
+/// The sizes of the values that ops other than arithmetic handle.
 const SIZES: &[u8] = &[1, 2, 4];
+
+/// The sizes of the values that arithmetic handles. An 8-byte value is held in a 64-bit register.
+const VALUES: &[u8] = &[1, 2, 4, 8];
 
 /// A function's graph and the kinds of its declared locals.
 pub struct Lowered {
@@ -38,6 +44,8 @@ struct Lowering<'a> {
 	storage: BTreeMap<(Space, u64), u16>,
 	first_temporary: u16,
 	used_temporaries: u16,
+	first_wide_temporary: u16,
+	used_wide_temporaries: u16,
 }
 
 fn is_storage(space: Space) -> bool {
@@ -46,6 +54,15 @@ fn is_storage(space: Space) -> bool {
 
 fn bits(size: u8) -> i32 {
 	i32::from(size) * 8
+}
+
+/// The type of the register that holds a value of `size` bytes.
+fn kind(size: u8) -> integer::Type {
+	if size > 4 {
+		integer::Type::I64
+	} else {
+		integer::Type::I32
+	}
 }
 
 /// The 32-bit pattern of the low `size` bytes of `value`.
@@ -87,8 +104,8 @@ fn layout(
 		.chain(module.interface.iter().copied());
 
 	for varnode in named {
-		if !SIZES.contains(&varnode.size) {
-			return Err(error(format!("{varnode:?} is not 1, 2 or 4 bytes")));
+		if !VALUES.contains(&varnode.size) {
+			return Err(error(format!("{varnode:?} is not 1, 2, 4 or 8 bytes")));
 		}
 
 		if !is_storage(varnode.space) {
@@ -124,9 +141,9 @@ fn layout(
 	let mut storage = BTreeMap::new();
 
 	for (varnode, register) in module.interface.iter().zip(base..) {
-		if varnode.space != Space::Register {
+		if varnode.space != Space::Register || varnode.size > 4 {
 			return Err(error(format!(
-				"the interface names {varnode:?}, which is no register"
+				"the interface names {varnode:?}, which is no register of at most 4 bytes"
 			)));
 		}
 
@@ -136,13 +153,16 @@ fn layout(
 	// The slot after the interface holds an indirect call's address.
 	let mut locals = vec![LocalKind::I32];
 
-	for key in sizes.keys() {
+	for (key, &size) in &sizes {
 		if !storage.contains_key(key) {
 			storage.insert(
 				*key,
 				base + interface + u16::try_from(locals.len()).unwrap(),
 			);
-			locals.push(LocalKind::I32);
+			locals.push(match kind(size) {
+				integer::Type::I64 => LocalKind::I64,
+				integer::Type::I32 => LocalKind::I32,
+			});
 		}
 	}
 
@@ -168,10 +188,32 @@ impl Lowering<'_> {
 		self.first_temporary + self.used_temporaries - 1
 	}
 
+	fn wide_temporary(&mut self) -> u16 {
+		assert!(
+			self.used_wide_temporaries < WIDE_TEMPORARIES,
+			"an op uses more 64-bit temporaries than the lowering reserves"
+		);
+
+		self.used_wide_temporaries += 1;
+
+		self.first_wide_temporary + self.used_wide_temporaries - 1
+	}
+
 	/// A register holding the value of `varnode`.
 	fn source(&mut self, varnode: Varnode) -> Result<u16, Error> {
 		match varnode.space {
+			Space::Constant if varnode.size > 4 => {
+				let register = self.wide_temporary();
+
+				self.code
+					.add_i64_constant(register, i64::from_ne_bytes(varnode.offset.to_ne_bytes()));
+
+				Ok(register)
+			}
 			Space::Constant => Ok(self.constant(low_i32(varnode.offset, varnode.size))),
+			Space::Memory if varnode.size > 4 => {
+				Err(self.error(format!("{varnode:?} is a read of more than 4 bytes")))
+			}
 			Space::Register | Space::Unique => Ok(self.storage[&(varnode.space, varnode.offset)]),
 			Space::Memory => {
 				let register = self.temporary();
@@ -254,9 +296,9 @@ impl Lowering<'_> {
 		raised
 	}
 
-	/// The `size`-byte `register` sign-extended to 32 bits.
+	/// The `size`-byte `register` sign-extended to the width of its type.
 	fn signed(&mut self, register: u16, size: u8) -> u16 {
-		if size == 4 {
+		if size >= 4 {
 			return register;
 		}
 
@@ -317,10 +359,11 @@ impl Lowering<'_> {
 		use integer::{BinaryOperator as B, CompareOperator as C};
 
 		self.used_temporaries = 0;
+		self.used_wide_temporaries = 0;
 
 		match op.operation {
 			Operation::Copy => {
-				self.check(op, 1, true, SIZES)?;
+				self.check(op, 1, true, VALUES)?;
 				self.same_size(op)?;
 
 				let source = self.source(op.inputs[0])?;
@@ -380,13 +423,54 @@ impl Lowering<'_> {
 				self.code.add_local_set(slot, target);
 				self.call(import, 1);
 			}
+			Operation::CallOther(import) => {
+				self.check(op, op.inputs.len(), op.output.is_some(), SIZES)?;
+
+				// Reading an input's value takes up to two temporaries, and the result takes one.
+				let inputs = u16::try_from(op.inputs.len()).unwrap_or(u16::MAX);
+
+				if inputs.saturating_add(3) > TEMPORARIES {
+					return Err(self.error(format!(
+						"{op:?} has more inputs than the lowering has temporaries for"
+					)));
+				}
+
+				let parameters = self.first_temporary + self.used_temporaries;
+
+				for &input in &op.inputs {
+					let parameter = self.temporary();
+					let value = self.source(input)?;
+
+					self.code.add_local_set(parameter, value);
+					self.used_temporaries = parameter + 1 - self.first_temporary;
+				}
+
+				let result = self.temporary();
+				let results = u16::from(op.output.is_some());
+
+				self.code
+					.add_ref_function(SCRATCH, u16::try_from(import).unwrap());
+				self.code.add_call(
+					(result, result + results),
+					(parameters, parameters + inputs),
+					SCRATCH,
+					0,
+				);
+
+				if let Some(output) = op.output {
+					let destination = self.destination(output)?;
+
+					self.code.add_local_set(destination, result);
+					self.truncate(destination, output.size);
+				}
+			}
 			Operation::IntAdd
 			| Operation::IntSub
 			| Operation::IntMult
 			| Operation::IntAnd
 			| Operation::IntOr
 			| Operation::IntXor => {
-				self.check(op, 2, true, SIZES)?;
+				self.check(op, 2, true, VALUES)?;
 
 				let size = self.same_size(op)?;
 				let operator = match op.operation {
@@ -401,7 +485,8 @@ impl Lowering<'_> {
 				let rhs = self.source(op.inputs[1])?;
 				let destination = self.destination(op.output.unwrap())?;
 
-				self.binary(destination, lhs, rhs, operator);
+				self.code
+					.add_integer_binary_operation(destination, lhs, rhs, kind(size), operator);
 				self.truncate(destination, size);
 			}
 			Operation::IntLeft | Operation::IntRight | Operation::IntSRight => {
@@ -412,7 +497,7 @@ impl Lowering<'_> {
 			| Operation::IntLess
 			| Operation::IntLessEqual
 			| Operation::IntSLess => {
-				self.check(op, 2, true, SIZES)?;
+				self.check(op, 2, true, VALUES)?;
 
 				let size = self.compared_size(op)?;
 				let mut lhs = self.source(op.inputs[0])?;
@@ -430,7 +515,13 @@ impl Lowering<'_> {
 					}
 				};
 
-				self.compare(self.destination(op.output.unwrap())?, lhs, rhs, operator);
+				self.code.add_integer_compare_operation(
+					self.destination(op.output.unwrap())?,
+					lhs,
+					rhs,
+					kind(size),
+					operator,
+				);
 			}
 			Operation::IntCarry | Operation::IntSCarry | Operation::IntSBorrow => {
 				self.check(op, 2, true, SIZES)?;
@@ -470,7 +561,7 @@ impl Lowering<'_> {
 				}
 			}
 			Operation::IntZExt | Operation::IntSExt => {
-				self.check(op, 1, true, SIZES)?;
+				self.check(op, 1, true, VALUES)?;
 
 				let input = op.inputs[0];
 				let output = op.output.unwrap();
@@ -481,13 +572,22 @@ impl Lowering<'_> {
 
 				let mut source = self.source(input)?;
 				let destination = self.destination(output)?;
+				let signed = matches!(op.operation, Operation::IntSExt);
 
-				if matches!(op.operation, Operation::IntSExt) {
+				if signed {
 					source = self.signed(source, input.size);
-					self.code.add_local_set(destination, source);
-					self.truncate(destination, output.size);
+				}
+
+				if output.size > 4 {
+					self.code.add_integer_widen(destination, source);
+
+					if signed {
+						self.code
+							.add_integer_extend(destination, destination, ExtendType::I64_S32);
+					}
 				} else {
 					self.code.add_local_set(destination, source);
+					self.truncate(destination, output.size);
 				}
 			}
 			Operation::IntNegate => {
@@ -501,8 +601,31 @@ impl Lowering<'_> {
 				self.binary(destination, source, ones, B::ExclusiveOr);
 				self.truncate(destination, size);
 			}
+			Operation::LzCount => {
+				self.check(op, 1, true, SIZES)?;
+
+				let size = op.inputs[0].size;
+				let source = self.source(op.inputs[0])?;
+				let output = op.output.unwrap();
+				let destination = self.destination(output)?;
+
+				self.code.add_integer_unary_operation(
+					destination,
+					source,
+					integer::Type::I32,
+					integer::UnaryOperator::LeadingZeros,
+				);
+
+				if size < 4 {
+					let above = self.constant(32 - bits(size));
+
+					self.binary(destination, destination, above, B::Subtract);
+				}
+
+				self.truncate(destination, output.size);
+			}
 			Operation::Subpiece => {
-				self.check(op, 2, true, SIZES)?;
+				self.check(op, 2, true, VALUES)?;
 
 				let [input, piece] = [op.inputs[0], op.inputs[1]];
 				let output = op.output.unwrap();
@@ -515,14 +638,36 @@ impl Lowering<'_> {
 
 				let source = self.source(input)?;
 				let destination = self.destination(output)?;
-				let amount = self.constant(i32::try_from(piece.offset).unwrap() * 8);
+				let shift = i32::try_from(piece.offset).unwrap() * 8;
 
-				self.binary(
-					destination,
-					source,
-					amount,
-					B::ShiftRight { is_signed: false },
-				);
+				match (input.size > 4, output.size > 4) {
+					(false, _) => {
+						let amount = self.constant(shift);
+
+						self.binary(
+							destination,
+							source,
+							amount,
+							B::ShiftRight { is_signed: false },
+						);
+					}
+					(true, true) => self.code.add_local_set(destination, source),
+					(true, false) => {
+						let amount = self.wide_temporary();
+						let piece = self.wide_temporary();
+
+						self.code.add_i64_constant(amount, i64::from(shift));
+						self.code.add_integer_binary_operation(
+							piece,
+							source,
+							amount,
+							integer::Type::I64,
+							B::ShiftRight { is_signed: false },
+						);
+						self.code.add_integer_narrow(destination, piece);
+					}
+				}
+
 				self.truncate(destination, output.size);
 			}
 			Operation::BoolNegate => {
@@ -585,51 +730,63 @@ impl Lowering<'_> {
 	fn lower_shift(&mut self, op: &Op) -> Result<(), Error> {
 		use integer::{BinaryOperator as B, CompareOperator as C};
 
-		self.check(op, 2, true, SIZES)?;
+		self.check(op, 2, true, VALUES)?;
 
 		let output = op.output.unwrap();
 		let size = op.inputs[0].size;
 
-		if output.size != size {
+		if output.size != size || op.inputs[1].size > 4 {
 			return Err(self.error(format!("{op:?} mixes sizes")));
 		}
 
+		let kind = kind(size);
 		let mut value = self.source(op.inputs[0])?;
-		let amount = self.source(op.inputs[1])?;
+		let mut amount = self.source(op.inputs[1])?;
 		let destination = self.destination(output)?;
 		let width = self.constant(bits(size));
 		let within = self.temporary();
+
+		self.compare(within, amount, width, C::LessThan { is_signed: false });
+
+		if kind == integer::Type::I64 {
+			let wide = self.wide_temporary();
+
+			self.code.add_integer_widen(wide, amount);
+			amount = wide;
+		}
+
 		let (operator, beyond) = match op.operation {
 			Operation::IntLeft => (B::ShiftLeft, None),
 			Operation::IntRight => (B::ShiftRight { is_signed: false }, None),
 			_ => {
 				value = self.signed(value, size);
 
-				(B::ShiftRight { is_signed: true }, Some(self.constant(31)))
+				let sign = match kind {
+					integer::Type::I64 => {
+						let sign = self.wide_temporary();
+
+						self.code.add_i64_constant(sign, 63);
+
+						sign
+					}
+					integer::Type::I32 => self.constant(31),
+				};
+
+				(B::ShiftRight { is_signed: true }, Some(sign))
 			}
 		};
 
-		self.compare(within, amount, width, C::LessThan { is_signed: false });
 		self.code.add_if(
 			within,
-			|code| match beyond {
-				Some(sign) => code.add_integer_binary_operation(
-					destination,
-					value,
-					sign,
-					integer::Type::I32,
-					operator,
-				),
-				None => code.add_i32_constant(destination, 0),
+			|code| match (beyond, kind) {
+				(Some(sign), _) => {
+					code.add_integer_binary_operation(destination, value, sign, kind, operator);
+				}
+				(None, integer::Type::I64) => code.add_i64_constant(destination, 0),
+				(None, integer::Type::I32) => code.add_i32_constant(destination, 0),
 			},
 			|code| {
-				code.add_integer_binary_operation(
-					destination,
-					value,
-					amount,
-					integer::Type::I32,
-					operator,
-				);
+				code.add_integer_binary_operation(destination, value, amount, kind, operator);
 			},
 		);
 		self.truncate(destination, size);
@@ -719,8 +876,10 @@ pub fn lower(module: &Module, function: usize) -> Result<Lowered, Error> {
 	let (storage, mut locals) = layout(module, function)?;
 	let parameters = u16::try_from(module.interface.len()).unwrap();
 	let first_temporary = Name::COUNT + parameters + u16::try_from(locals.len()).unwrap();
+	let first_wide_temporary = first_temporary + TEMPORARIES;
 
 	locals.extend((0..TEMPORARIES).map(|_| LocalKind::I32));
+	locals.extend((0..WIDE_TEMPORARIES).map(|_| LocalKind::I64));
 
 	let mut lowering = Lowering {
 		module,
@@ -729,6 +888,8 @@ pub fn lower(module: &Module, function: usize) -> Result<Lowered, Error> {
 		storage,
 		first_temporary,
 		used_temporaries: 0,
+		first_wide_temporary,
+		used_wide_temporaries: 0,
 	};
 
 	lowering.lower()?;

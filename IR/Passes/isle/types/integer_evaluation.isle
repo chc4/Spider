@@ -34,6 +34,18 @@
 (decl pure I64ComparisonFoldingEnabled (IntegerCompareOperator) bool)
 (extern constructor I64ComparisonFoldingEnabled i64_comparison_folding_enabled)
 
+(decl pure NarrowI64Value (i64) i32)
+(extern constructor NarrowI64Value narrow_i64_value)
+
+(decl pure ZeroExtendI32Value (i32) i64)
+(extern constructor ZeroExtendI32Value zero_extend_i32_value)
+
+(decl pure SignExtendI32Value (ExtendType i32) i32)
+(extern constructor SignExtendI32Value sign_extend_i32_value)
+
+(decl pure SignExtendI64Value (ExtendType i64) i64)
+(extern constructor SignExtendI64Value sign_extend_i64_value)
+
 (decl pure WidenI32Value (i32) i64)
 (extern constructor WidenI32Value widen_i32_value)
 (convert i32 i64 WidenI32Value)

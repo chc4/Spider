@@ -161,6 +161,47 @@ impl Context for RegionContext<'_> {
 		i64::from(arg0)
 	}
 
+	#[expect(
+		clippy::cast_possible_truncation,
+		reason = "narrowing keeps the low 32 bits"
+	)]
+	fn narrow_i64_value(&mut self, arg0: i64) -> i32 {
+		arg0 as i32
+	}
+
+	fn zero_extend_i32_value(&mut self, arg0: i32) -> i64 {
+		i64::from(arg0.cast_unsigned())
+	}
+
+	#[expect(
+		clippy::cast_possible_truncation,
+		reason = "sign extension reads the low bits of its width"
+	)]
+	fn sign_extend_i32_value(&mut self, kind: &ExtendType, value: i32) -> i32 {
+		match *kind {
+			ExtendType::I32_S8 => i32::from(value as i8),
+			ExtendType::I32_S16 => i32::from(value as i16),
+			ExtendType::I64_S8 | ExtendType::I64_S16 | ExtendType::I64_S32 => {
+				unreachable!("an i32 is sign-extended within 32 bits")
+			}
+		}
+	}
+
+	#[expect(
+		clippy::cast_possible_truncation,
+		reason = "sign extension reads the low bits of its width"
+	)]
+	fn sign_extend_i64_value(&mut self, kind: &ExtendType, value: i64) -> i64 {
+		match *kind {
+			ExtendType::I64_S8 => i64::from(value as i8),
+			ExtendType::I64_S16 => i64::from(value as i16),
+			ExtendType::I64_S32 => i64::from(value as i32),
+			ExtendType::I32_S8 | ExtendType::I32_S16 => {
+				unreachable!("an i64 is sign-extended within 64 bits")
+			}
+		}
+	}
+
 	fn get_integer_unary_operation(
 		&mut self,
 		arg0: Link,

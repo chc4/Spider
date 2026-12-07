@@ -506,6 +506,33 @@ define_optimizations!(
 	),
 	(
 		[Isle],
+		fold_integer_narrow,
+		FoldIntegerNarrow,
+		"fold-integer-narrow",
+		One,
+		IntegerConstantFolding,
+		"Fold narrowing of an i64 constant."
+	),
+	(
+		[Isle],
+		fold_integer_widen,
+		FoldIntegerWiden,
+		"fold-integer-widen",
+		One,
+		IntegerConstantFolding,
+		"Fold widening of an i32 constant."
+	),
+	(
+		[Isle],
+		fold_integer_sign_extend,
+		FoldIntegerSignExtend,
+		"fold-integer-sign-extend",
+		One,
+		IntegerConstantFolding,
+		"Fold sign extension of an integer constant."
+	),
+	(
+		[Isle],
 		reduce_idempotent_sign_extension,
 		ReduceIdempotentSignExtension,
 		"reduce-idempotent-sign-extension",

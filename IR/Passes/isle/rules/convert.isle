@@ -1,5 +1,41 @@
 (decl partial SimplifyConvert (Link) Link)
 
+(rule 13
+	(SimplifyConvert
+		(IntegerNarrow (I64 value))
+	)
+	(if-let true (OptimizationEnabled (Optimization.FoldIntegerNarrow)))
+
+	(I32 (NarrowI64Value value))
+)
+
+(rule 12
+	(SimplifyConvert
+		(IntegerWiden (I32 value))
+	)
+	(if-let true (OptimizationEnabled (Optimization.FoldIntegerWiden)))
+
+	(I64 (ZeroExtendI32Value value))
+)
+
+(rule 11
+	(SimplifyConvert
+		(IntegerSignExtend (I32 value) kind)
+	)
+	(if-let true (OptimizationEnabled (Optimization.FoldIntegerSignExtend)))
+
+	(I32 (SignExtendI32Value kind value))
+)
+
+(rule 10
+	(SimplifyConvert
+		(IntegerSignExtend (I64 value) kind)
+	)
+	(if-let true (OptimizationEnabled (Optimization.FoldIntegerSignExtend)))
+
+	(I64 (SignExtendI64Value kind value))
+)
+
 (rule 9
 	(SimplifyConvert
 		(IntegerSignExtend

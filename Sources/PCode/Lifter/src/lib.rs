@@ -68,6 +68,9 @@ pub enum Operation {
 	/// A call through the address the first input holds, to the import of this index. The import
 	/// takes the address as a parameter after the interface registers.
 	CallIndirect(usize),
+	/// A user-defined op of the SLEIGH spec, which calls the import of this index. The import takes
+	/// the op's inputs and gives its output, if it has one.
+	CallOther(usize),
 	IntAdd,
 	IntSub,
 	IntMult,
@@ -88,6 +91,7 @@ pub enum Operation {
 	IntZExt,
 	IntSExt,
 	IntNegate,
+	LzCount,
 	Subpiece,
 	BoolNegate,
 	BoolAnd,
