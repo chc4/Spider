@@ -39,13 +39,6 @@ pub trait Policy {
 	/// Returns the nonzero kind mask required by the given output port.
 	fn kind(&self, node: &Node, port: u16) -> u8;
 
-	/// Returns whether the target keeps the value that a match or a repeat gives at the
-	/// given output port. One that it does not is neither copied from what the regions
-	/// give nor read as a value, and [`Policy::kind`] gives it a kind that no other value has.
-	fn keeps_output(&self, _node: &Node, _port: u16) -> bool {
-		true
-	}
-
 	/// Returns whether the node's value should occupy a register.
 	fn should_materialize(&self, node: &Node) -> bool;
 
