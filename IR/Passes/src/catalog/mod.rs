@@ -425,6 +425,15 @@ define_optimizations!(
 	),
 	(
 		[],
+		canonicalize_conditions,
+		ConditionCanonicalization,
+		"canonicalize-conditions",
+		Two,
+		IntegerComparisons,
+		"Write each condition in one form, given the branches taken to reach it."
+	),
+	(
+		[],
 		simplify_known_bits,
 		KnownBitsSimplification,
 		"simplify-known-bits",

@@ -51,7 +51,7 @@ macro_rules! foreign_binary_signatures {
 /// A congruence class key: two nodes with equal signatures always compute the
 /// same value, because they perform the same operation on the same operands.
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
-enum Signature {
+pub(crate) enum Signature {
 	Null,
 	I32(i32),
 	I64(i64),
@@ -209,7 +209,7 @@ impl Signature {
 	}
 
 	#[expect(clippy::too_many_lines, reason = "exhaustive match over node variants")]
-	fn of(node: &Node) -> Option<Self> {
+	pub(crate) fn of(node: &Node) -> Option<Self> {
 		match node {
 			Node::Function(_)
 			| Node::Match(_)

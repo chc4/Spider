@@ -226,7 +226,7 @@ fn boolean_test(compare: &CompareOperation, lhs: Bits, rhs: Bits) -> Option<(Lin
 }
 
 /// The known bits of a 32-bit binary operation's result.
-fn binary(operator: BinaryOperator, lhs: Bits, rhs: Bits) -> Bits {
+pub(crate) fn binary(operator: BinaryOperator, lhs: Bits, rhs: Bits) -> Bits {
 	let amount = rhs.value().map(|amount| amount & 31);
 	match operator {
 		BinaryOperator::And => lhs.and(rhs),
@@ -254,7 +254,7 @@ fn binary(operator: BinaryOperator, lhs: Bits, rhs: Bits) -> Bits {
 }
 
 /// What a comparison's operands decide: Some(result) when every value they may have gives it.
-fn decided(operator: CompareOperator, lhs: Bits, rhs: Bits) -> Option<bool> {
+pub(crate) fn decided(operator: CompareOperator, lhs: Bits, rhs: Bits) -> Option<bool> {
 	match operator {
 		// a bit known on both sides and different: never equal
 		CompareOperator::Equal | CompareOperator::NotEqual => {
@@ -289,7 +289,7 @@ fn decided(operator: CompareOperator, lhs: Bits, rhs: Bits) -> Option<bool> {
 	}
 }
 
-/// What one known-bits pass changed.
+/// What a pass that rewrites nested regions changed.
 #[must_use = "propagate whether this pass changed the graph"]
 pub struct Simplified {
 	/// Whether anything changed, in the region or in a region nested in it.

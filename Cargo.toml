@@ -37,11 +37,13 @@ list = { git = "https://github.com/SovereignSatellite/RustListDataStructure.git"
 set = { git = "https://github.com/SovereignSatellite/RustSetDataStructure.git", rev = "b82ef8c" }
 
 cranelift-isle = { version = "=0.131.0", default-features = false }
+biodivine-lib-bdd = "0.6.3"
 hashbrown = { version = "=0.17.0", default-features = false, features = [
 	"default-hasher",
 	"equivalent",
 	"inline-more",
 ] }
+proptest = "1"
 parking_lot = { version = "=0.12.5", default-features = false, features = [
 	"arc_lock",
 ] }

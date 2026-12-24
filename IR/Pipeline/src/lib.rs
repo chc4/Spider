@@ -11,7 +11,7 @@ use ir_passes::{
 	catalog::{OptimizationStages, Optimizations},
 	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition},
 	normalize::{ConstantIsolator, DeadPortEliminator, TopologicalCompactor, identity},
-	simplify::{CommonNodeEliminator, control_folder, isle, known_bits, memory_chain},
+	simplify::{CommonNodeEliminator, conditions, control_folder, isle, known_bits, memory_chain},
 };
 
 /// Provide the resolved policy consumed by one optimizer run.
@@ -58,14 +58,14 @@ impl Optimizer {
 		}
 	}
 
-	/// One round of the generic passes: whether it changed anything, and the nested regions known
-	/// bits rewrote (known_bits::Simplified), which must be optimized again.
+	/// One round of the generic passes: whether it changed anything, and what each pass that rewrites
+	/// nested regions changed, since those must be optimized again.
 	fn run_generic_round(
 		&mut self,
 		region: &mut Region,
 		optimizations: &Optimizations,
 		optimization_stages: OptimizationStages,
-	) -> (bool, Option<known_bits::Simplified>) {
+	) -> (bool, Vec<known_bits::Simplified>) {
 		let mut changed = false;
 
 		changed |= optimization_stages.control_folder
@@ -83,8 +83,14 @@ impl Optimizer {
 			&& memory_chain::forward_loads(region.nodes_mut());
 		changed |= optimizations.hoist_loads_from_branches
 			&& memory_chain::hoist_loads_from_branches(region.nodes_mut());
-		let simplified = optimizations.simplify_known_bits.then(|| known_bits::simplify(region));
-		changed |= simplified.as_ref().is_some_and(|simplified| simplified.changed);
+		let mut simplified = Vec::new();
+		if optimizations.canonicalize_conditions {
+			simplified.push(conditions::simplify(region));
+		}
+		if optimizations.simplify_known_bits {
+			simplified.push(known_bits::simplify(region));
+		}
+		changed |= simplified.iter().any(|simplified| simplified.changed);
 		changed |= optimizations.eliminate_dead_stores
 			&& memory_chain::eliminate_dead_stores(region.nodes_mut());
 		changed |= optimizations.eliminate_dead_stores && memory_chain::untie_dead_reads(region.nodes_mut());
@@ -128,7 +134,7 @@ impl Optimizer {
 
 		for _ in 0..configuration.round_limit {
 			let (changed, simplified) = self.run_generic_round(region, optimizations, optimization_stages);
-			if let Some(simplified) = &simplified {
+			for simplified in &simplified {
 				self.reoptimize_nested(simplified, configuration, optimization_stages, lower_target_nodes);
 			}
 			if changed {

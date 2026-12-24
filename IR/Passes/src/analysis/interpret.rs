@@ -920,7 +920,7 @@ impl<D: Domain> Walker<'_, D> {
 }
 
 /// The ids of a region's nodes, each after every node it uses.
-fn order(nodes: &[Node]) -> Vec<usize> {
+pub(crate) fn order(nodes: &[Node]) -> Vec<usize> {
 	fn visit(nodes: &[Node], id: usize, visited: &mut Set, order: &mut Vec<usize>) {
 		if visited.grow_insert(id) {
 			return;

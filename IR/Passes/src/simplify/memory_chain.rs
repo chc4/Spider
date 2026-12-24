@@ -703,7 +703,7 @@ fn same_value(a_nodes: &[Node], a: Link, b_nodes: &[Node], b: Link, width: i64) 
 }
 
 /// The nodes of a region reachable from its results node and its exports.
-fn live_nodes(nodes: &[Node]) -> Vec<bool> {
+pub(super) fn live_nodes(nodes: &[Node]) -> Vec<bool> {
 	let mut live = alloc::vec![false; nodes.len()];
 	let mut work: Vec<usize> = (0..nodes.len())
 		.filter(|&id| {

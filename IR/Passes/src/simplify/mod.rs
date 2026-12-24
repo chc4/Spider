@@ -4,6 +4,7 @@ pub use self::common_node_eliminator::CommonNodeEliminator;
 
 mod common_node_eliminator;
 
+pub mod conditions;
 pub mod control_folder;
 pub mod isle;
 pub mod known_bits;

@@ -7,6 +7,7 @@ edition = "2024"
 workspace = true
 
 [dependencies]
+biodivine-lib-bdd.workspace = true
 hashbrown.workspace = true
 ir-graph.workspace = true
 luau-foreign.workspace = true

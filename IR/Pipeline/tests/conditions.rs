@@ -1,0 +1,313 @@
+//! What the optimizer does to conditions, over generated programs: it keeps what a program returns,
+//! and programs that write one condition in different ways become one graph.
+
+use std::sync::Arc;
+
+use ir_graph::{
+	Link, Node, Region,
+	operation::integer::{BinaryOperation, BinaryOperator, CompareOperation, CompareOperator, Type},
+	region::{Function, Match, Repeat},
+};
+use ir_passes::{catalog::Optimizations, simplify::conditions};
+use ir_pipeline::{OptimizationConfiguration, Optimizer};
+use parking_lot::Mutex;
+use proptest::prelude::*;
+
+/// The arguments of a generated program.
+const ARGUMENTS: u16 = 2;
+
+/// What an operand of a comparison is, in a program or in a graph.
+#[derive(Clone, Debug, PartialEq)]
+enum Term {
+	Argument(u16),
+	Constant(i32),
+	Compare(CompareOperator, Box<Term>, Box<Term>),
+	Binary(BinaryOperator, Box<Term>, Box<Term>),
+	/// The first when the condition is 0.
+	Select(Box<Term>, Vec<Term>),
+	/// Result `port` of a loop. The results and the condition to go on are of the body's arguments,
+	/// which are `initial` and then the results of the round before.
+	Loop { initial: Vec<Term>, results: Vec<Term>, condition: Box<Term>, port: u16 },
+}
+
+impl Term {
+	fn eval(&self, arguments: &[i32]) -> i32 {
+		match self {
+			&Self::Argument(port) => arguments[usize::from(port)],
+			&Self::Constant(value) => value,
+			Self::Compare(operator, lhs, rhs) => {
+				let (lhs, rhs) = (lhs.eval(arguments), rhs.eval(arguments));
+				let unsigned = (lhs.cast_unsigned(), rhs.cast_unsigned());
+				i32::from(match operator {
+					CompareOperator::Equal => lhs == rhs,
+					CompareOperator::NotEqual => lhs != rhs,
+					CompareOperator::LessThan { is_signed: true } => lhs < rhs,
+					CompareOperator::LessThan { is_signed: false } => unsigned.0 < unsigned.1,
+					CompareOperator::LessThanEqual { is_signed: true } => lhs <= rhs,
+					CompareOperator::LessThanEqual { is_signed: false } => unsigned.0 <= unsigned.1,
+				})
+			}
+			Self::Binary(operator, lhs, rhs) => {
+				let (lhs, rhs) = (lhs.eval(arguments), rhs.eval(arguments));
+				match operator {
+					BinaryOperator::And => lhs & rhs,
+					BinaryOperator::Or => lhs | rhs,
+					BinaryOperator::ExclusiveOr => lhs ^ rhs,
+					BinaryOperator::Add => lhs.wrapping_add(rhs),
+					BinaryOperator::Subtract => lhs.wrapping_sub(rhs),
+					other => panic!("no program has {other:?}"),
+				}
+			}
+			Self::Select(condition, arms) => {
+				arms[usize::try_from(condition.eval(arguments)).expect("a condition selects an arm")].eval(arguments)
+			}
+			Self::Loop { initial, results, condition, port } => {
+				let mut current: Vec<i32> = initial.iter().map(|initial| initial.eval(arguments)).collect();
+				for _ in 0..=ROUNDS_OF_LOOP {
+					let next = results.iter().map(|result| result.eval(&current)).collect();
+					let goes_on = condition.eval(&current) != 0;
+					current = next;
+					if !goes_on {
+						return current[usize::from(*port)];
+					}
+				}
+				panic!("the loops of programs end");
+			}
+		}
+	}
+
+	/// Adds the nodes that compute it to a region whose node `arguments` is its `count` arguments.
+	fn add(&self, nodes: &mut Vec<Node>, arguments: u32, count: u16) -> Link {
+		match self {
+			&Self::Argument(port) => Link(arguments, port),
+			&Self::Constant(value) => Node::add_i32_into(nodes, value),
+			Self::Compare(operator, lhs, rhs) => {
+				let (lhs, rhs) = (lhs.add(nodes, arguments, count), rhs.add(nodes, arguments, count));
+				CompareOperation::add_into(nodes, lhs, rhs, Type::I32, *operator)
+			}
+			Self::Binary(operator, lhs, rhs) => {
+				let (lhs, rhs) = (lhs.add(nodes, arguments, count), rhs.add(nodes, arguments, count));
+				BinaryOperation::add_into(nodes, lhs, rhs, Type::I32, *operator)
+			}
+			Self::Select(condition, arms) => {
+				let condition = condition.add(nodes, arguments, count);
+				let passed = (0..count).map(|port| Link(arguments, port)).collect();
+				let [on_false, on_true] = arms.as_slice() else { panic!("a program's selects have two arms") };
+				let id = Match::add_if_into(
+					nodes,
+					passed,
+					condition,
+					|nodes, arguments| vec![on_false.add(nodes, arguments, count)],
+					|nodes, arguments| vec![on_true.add(nodes, arguments, count)],
+				);
+				Link(id, 0)
+			}
+			Self::Loop { initial, results, condition, port } => {
+				let initial: Vec<Link> = initial.iter().map(|initial| initial.add(nodes, arguments, count)).collect();
+				let inner = u16::try_from(initial.len()).unwrap();
+				let id = Repeat::add_into(nodes, initial, |nodes, arguments| {
+					let results = results.iter().map(|result| result.add(nodes, arguments, inner)).collect();
+					(results, condition.add(nodes, arguments, inner))
+				});
+				Link(id, *port)
+			}
+		}
+	}
+
+	/// What a value of a region computes, given what the region's arguments are.
+	fn of(nodes: &[Node], link: Link, arguments: &[Self]) -> Self {
+		let of = |link| Box::new(Self::of(nodes, link, arguments));
+		match &nodes[usize::try_from(link.0).unwrap()] {
+			Node::FunctionArguments(_) | Node::BranchArguments(_) | Node::RepeatArguments(_) => arguments[usize::from(link.1)].clone(),
+			Node::Identity(identity) => Self::of(nodes, identity.sources[usize::from(link.1)], arguments),
+			&Node::I32(value) => Self::Constant(value),
+			Node::IntegerCompareOperation(compare) => Self::Compare(compare.operator, of(compare.lhs), of(compare.rhs)),
+			Node::IntegerBinaryOperation(binary) => Self::Binary(binary.operator, of(binary.lhs), of(binary.rhs)),
+			Node::Match(matcher) => {
+				let matcher = matcher.lock();
+				let passed: Vec<Self> = matcher.arguments.iter().map(|&argument| *of(argument)).collect();
+				let arm = |branch: &Arc<Mutex<_>>| {
+					let branch: parking_lot::MutexGuard<'_, ir_graph::region::Branch> = branch.lock();
+					Self::of(&branch.nodes, branch.results().sources[usize::from(link.1)], &passed)
+				};
+				Self::Select(of(matcher.condition), matcher.branches.iter().map(arm).collect())
+			}
+			Node::Repeat(repeat) => {
+				let repeat = repeat.lock();
+				let initial = repeat.arguments.iter().map(|&argument| *of(argument)).collect();
+				let passed: Vec<Self> = (0..repeat.argument_count()).map(Self::Argument).collect();
+				let inner = |link| Self::of(&repeat.nodes, link, &passed);
+				let results = repeat.results();
+				Self::Loop {
+					initial,
+					results: results.sources.iter().map(|&source| inner(source)).collect(),
+					condition: Box::new(inner(results.condition)),
+					port: link.1,
+				}
+			}
+			_ => panic!("a graph of a program has only what programs have"),
+		}
+	}
+}
+
+/// The most rounds of a generated loop.
+const ROUNDS_OF_LOOP: i32 = 3;
+
+/// Rounds enough for the passes to settle on any generated program. The limit keeps passes that undo
+/// each other from running forever, and `the_passes_settle` finds them.
+const ROUNDS: u32 = 12;
+
+fn after_passes(program: &Term) -> Arc<Mutex<Function>> {
+	let function = Function::create(ARGUMENTS, |nodes, arguments| vec![program.add(nodes, arguments, ARGUMENTS)]);
+	let configuration = OptimizationConfiguration { optimizations: Optimizations::all(), round_limit: ROUNDS };
+	Optimizer::new().run(&function, &configuration, &mut |_, _| false);
+	function
+}
+
+fn term(function: &Mutex<Function>) -> Term {
+	let function = function.lock();
+	let arguments: Vec<Term> = (0..ARGUMENTS).map(Term::Argument).collect();
+	Term::of(&function.nodes, function.results().sources[0], &arguments)
+}
+
+/// What a program is after every pass.
+fn optimized(program: &Term) -> Term {
+	term(&after_passes(program))
+}
+
+/// Values around those that the generated constants compare with.
+const VALUES: [i32; 10] = [0, 1, 2, 3, 4, 5, i32::MAX, i32::MIN, -2, -1];
+
+fn constant() -> impl Strategy<Value = Term> {
+	prop::sample::select(&VALUES[..]).prop_map(Term::Constant)
+}
+
+fn comparison(arguments: u16) -> impl Strategy<Value = Term> {
+	let operator = prop_oneof![
+		4 => Just(CompareOperator::Equal),
+		2 => Just(CompareOperator::NotEqual),
+		1 => any::<bool>().prop_map(|is_signed| CompareOperator::LessThan { is_signed }),
+		1 => any::<bool>().prop_map(|is_signed| CompareOperator::LessThanEqual { is_signed }),
+	];
+	(operator, 0..arguments, prop_oneof![5 => constant(), 1 => (0..arguments).prop_map(Term::Argument)], any::<bool>()).prop_map(
+		|(operator, port, other, is_swapped)| {
+			let (lhs, rhs) = (Box::new(Term::Argument(port)), Box::new(other));
+			if is_swapped { Term::Compare(operator, rhs, lhs) } else { Term::Compare(operator, lhs, rhs) }
+		},
+	)
+}
+
+fn condition(arguments: u16) -> impl Strategy<Value = Term> {
+	comparison(arguments).prop_recursive(3, 6, 2, |inner| {
+		let operator = prop_oneof![Just(BinaryOperator::And), Just(BinaryOperator::Or), Just(BinaryOperator::ExclusiveOr)];
+		(operator, inner.clone(), inner).prop_map(|(operator, lhs, rhs)| Term::Binary(operator, Box::new(lhs), Box::new(rhs)))
+	})
+}
+
+/// Nested selects of constants, arguments, conditions and what `leaf` makes.
+fn selects(arguments: u16, leaf: BoxedStrategy<Term>) -> BoxedStrategy<Term> {
+	let leaf = prop_oneof![constant(), (0..arguments).prop_map(Term::Argument), condition(arguments), leaf];
+	leaf.prop_recursive(3, 8, 2, move |inner| {
+		(condition(arguments), inner.clone(), inner)
+			.prop_map(|(condition, on_false, on_true)| Term::Select(Box::new(condition), vec![on_false, on_true]))
+	})
+	.boxed()
+}
+
+/// A loop of up to `ROUNDS_OF_LOOP` rounds over the arguments, the number of the round and a value that
+/// each round computes. It returns one of the last two.
+fn repeat() -> BoxedStrategy<Term> {
+	let (round, value) = (ARGUMENTS, ARGUMENTS + 1);
+	let body = selects(ARGUMENTS + 2, constant().boxed());
+	(constant(), body, 1..=ROUNDS_OF_LOOP, round..=value)
+		.prop_map(move |(first, body, rounds, port)| {
+			let arguments = (0..ARGUMENTS).map(Term::Argument);
+			let next = Term::Binary(BinaryOperator::Add, Box::new(Term::Argument(round)), Box::new(Term::Constant(1)));
+			let is_signed = true;
+			Term::Loop {
+				initial: arguments.clone().chain([Term::Constant(0), first]).collect(),
+				results: arguments.chain([next.clone(), body]).collect(),
+				condition: Box::new(Term::Compare(CompareOperator::LessThan { is_signed }, Box::new(next), Box::new(Term::Constant(rounds)))),
+				port,
+			}
+		})
+		.boxed()
+}
+
+fn program() -> impl Strategy<Value = Term> {
+	selects(ARGUMENTS, repeat())
+}
+
+/// The same condition written another way, as the choices say at each place.
+fn respelled(term: &Term, choices: &mut impl Iterator<Item = u8>) -> Term {
+	let not = |term: Term| Term::Compare(CompareOperator::Equal, Box::new(term), Box::new(Term::Constant(0)));
+	let (written, complement) = match term {
+		Term::Compare(operator, lhs, rhs) => {
+			let (complement, is_swapped) = match *operator {
+				CompareOperator::Equal => (CompareOperator::NotEqual, false),
+				CompareOperator::NotEqual => (CompareOperator::Equal, false),
+				CompareOperator::LessThan { is_signed } => (CompareOperator::LessThanEqual { is_signed }, true),
+				CompareOperator::LessThanEqual { is_signed } => (CompareOperator::LessThan { is_signed }, true),
+			};
+			let (left, right) = if is_swapped { (rhs, lhs) } else { (lhs, rhs) };
+			(term.clone(), Term::Compare(complement, left.clone(), right.clone()))
+		}
+		Term::Binary(operator, lhs, rhs) => {
+			let (lhs, rhs) = (Box::new(respelled(lhs, choices)), Box::new(respelled(rhs, choices)));
+			let is_swapped = choices.next() == Some(0);
+			let (lhs, rhs) = if is_swapped { (rhs, lhs) } else { (lhs, rhs) };
+			let written = Term::Binary(*operator, lhs.clone(), rhs.clone());
+			let complement = match operator {
+				BinaryOperator::And => Term::Binary(BinaryOperator::Or, Box::new(not(*lhs)), Box::new(not(*rhs))),
+				BinaryOperator::Or => Term::Binary(BinaryOperator::And, Box::new(not(*lhs)), Box::new(not(*rhs))),
+				_ => not(written.clone()),
+			};
+			(written, complement)
+		}
+		other => panic!("a condition is no {other:?}"),
+	};
+	match choices.next() {
+		Some(0) => not(complement),
+		Some(1) => Term::Binary(BinaryOperator::And, Box::new(written.clone()), Box::new(written)),
+		Some(2) => Term::Select(Box::new(complement), vec![Term::Constant(1), Term::Constant(0)]),
+		_ => written,
+	}
+}
+
+/// Every pair of values that the arguments are tested with.
+fn inputs() -> impl Iterator<Item = [i32; 2]> {
+	VALUES.into_iter().flat_map(|x| VALUES.map(|y| [x, y]))
+}
+
+proptest! {
+	#![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, rng_seed: prop::test_runner::RngSeed::Fixed(0), ..ProptestConfig::default() })]
+
+	#[test]
+	fn the_passes_settle(program in program()) {
+		let function = after_passes(&program);
+		let before = term(&function);
+		let changed = conditions::simplify(&mut Region::Function(Mutex::lock_arc(&function))).changed;
+		prop_assert!(!changed, "{:?} becomes {:?}", before, term(&function));
+	}
+
+	#[test]
+	fn a_program_returns_what_it_did(program in program()) {
+		let result = optimized(&program);
+		for arguments in inputs() {
+			prop_assert_eq!(program.eval(&arguments), result.eval(&arguments), "{:?} of {:?}", arguments, result);
+		}
+	}
+
+	#[test]
+	fn a_condition_has_one_form_however_it_is_written(condition in condition(ARGUMENTS), choices in prop::collection::vec(0..6_u8, 32)) {
+		let other = respelled(&condition, &mut choices.into_iter().chain(std::iter::repeat(5)));
+		prop_assert_eq!(optimized(&condition), optimized(&other), "{:?}", other);
+	}
+
+	#[test]
+	fn a_condition_is_decided_in_its_own_branches(condition in condition(ARGUMENTS), choices in prop::collection::vec(0..6_u8, 32)) {
+		let inner = respelled(&condition, &mut choices.into_iter().chain(std::iter::repeat(5)));
+		let nested = Term::Select(Box::new(condition.clone()), vec![inner.clone(), inner]);
+		prop_assert_eq!(optimized(&nested), optimized(&condition));
+	}
+}
