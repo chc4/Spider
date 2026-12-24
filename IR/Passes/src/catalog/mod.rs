@@ -425,6 +425,15 @@ define_optimizations!(
 	),
 	(
 		[],
+		forward_loads_out_of_matches,
+		ForwardLoadsOutOfMatches,
+		"forward-loads-out-of-matches",
+		Two,
+		MemoryForwarding,
+		"Forward a load after a match from what each path through the match left in the same bytes."
+	),
+	(
+		[],
 		canonicalize_conditions,
 		ConditionCanonicalization,
 		"canonicalize-conditions",
@@ -440,6 +449,15 @@ define_optimizations!(
 		Two,
 		IntegerConstantFolding,
 		"Fold or drop integer operations the known zero and one bits of their operands decide."
+	),
+	(
+		[],
+		fold_constant_outputs,
+		FoldConstantOutputs,
+		"fold-constant-outputs",
+		Two,
+		IntegerConstantFolding,
+		"Replace an output of a match or loop whose bits are all known with that constant, where known bits are simplified."
 	),
 	(
 		[],

@@ -1,4 +1,4 @@
-//! Load forwarding (from stores and earlier loads, within a region and into match branches)
+//! Load forwarding (from stores and earlier loads, within a region and into and out of match branches)
 //! and dead-store elimination along a memory's fence chain.
 //!
 //! The WebAssembly lifter emits every access as
@@ -25,10 +25,14 @@
 //! memory value at a constant offset. Anything else (a call, a cell write, a region
 //! boundary, an access at an unknown offset or of another memory value) stops the walk.
 
-use alloc::sync::Arc;
+use alloc::{
+	collections::{BTreeMap, BTreeSet},
+	sync::Arc,
+};
 use core::{iter, mem};
 
 use hashbrown::HashMap;
+use parking_lot::Mutex;
 use ir_graph::{
 	Link, Node,
 	region::{Branch, Match},
@@ -38,6 +42,8 @@ use ir_graph::{
 	},
 	tracer::identity_source,
 };
+
+use super::known_bits::Simplified;
 
 const WALK_LIMIT: usize = 4096;
 
@@ -260,6 +266,8 @@ enum Walk {
 	Found(Source),
 	/// The chain reached this region's argument port with nothing that touched the bytes.
 	Boundary(u16),
+	/// The chain reached this output of a match with nothing that touched the bytes.
+	Output(Link),
 	/// Something the walk does not understand.
 	Unknown,
 }
@@ -270,6 +278,9 @@ fn walk_back(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Acces
 	for _ in 0..WALK_LIMIT {
 		if current.0 == Branch::ARGUMENTS_ID && matches!(node_at(nodes, current), Node::BranchArguments(_)) {
 			return Walk::Boundary(current.1);
+		}
+		if matches!(node_at(nodes, current), Node::Match(_)) {
+			return Walk::Output(current);
 		}
 		let Some(sources) = fence_sources(nodes, current) else {
 			return Walk::Unknown;
@@ -312,10 +323,7 @@ fn materialize(nodes: &mut Vec<Node>, source: &Source, mask: Option<i32>) -> Opt
 				return None;
 			};
 			let stored = store.source;
-			Some(mask.map_or(stored, |mask| {
-				let mask = Node::add_i32_into(nodes, mask);
-				BinaryOperation::add_into(nodes, stored, mask, Type::I32, BinaryOperator::And)
-			}))
+			Some(mask.map_or(stored, |mask| masked_value(nodes, stored, mask)))
 		}
 	}
 }
@@ -350,6 +358,190 @@ pub fn forward_loads(nodes: &mut Vec<Node>) -> bool {
 		changed = true;
 	}
 	changed
+}
+
+/// Where the bytes at the end of a chain were last defined, through the matches on the way.
+enum Origin {
+	/// In this region.
+	Here(Source),
+	/// Before it: the bytes are as they came in at this argument.
+	Argument(u16),
+	/// In the branches of a match, or before it.
+	Match {
+		id: u32,
+		/// The origin in each branch.
+		branches: Vec<Origin>,
+		/// The origin in this region of each argument that a branch's origin is.
+		arguments: BTreeMap<u16, Origin>,
+	},
+}
+
+impl Origin {
+	/// Adds the arguments of this region that the bytes may come in at.
+	fn add_arguments(&self, ports: &mut BTreeSet<u16>) {
+		match self {
+			Self::Here(_) => {}
+			Self::Argument(port) => {
+				ports.insert(*port);
+			}
+			Self::Match { arguments, .. } => arguments.values().for_each(|origin| origin.add_arguments(ports)),
+		}
+	}
+}
+
+/// The origin of the bytes of `access`, when every path to it has one.
+fn origin(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access) -> Option<Origin> {
+	match walk_back(nodes, accesses, access) {
+		Walk::Found(source) => Some(Origin::Here(source)),
+		Walk::Boundary(port) => Some(Origin::Argument(port)),
+		Walk::Output(output) => stacker::maybe_grow(0x1_0000, 0x10_0000, || origin_in_match(nodes, accesses, access, output)),
+		Walk::Unknown => None,
+	}
+}
+
+/// The origin of the bytes of `access` in the memory that a region hands on as `memory`.
+fn handed_on(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access, memory: Link) -> Option<Origin> {
+	let memory = identity_source(nodes, memory);
+	// nothing orders an access to the memory value itself before what takes it
+	if accesses.contains_key(&memory) {
+		return None;
+	}
+	origin(nodes, accesses, &Access { memory, ..*access })
+}
+
+fn origin_in_match(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access, output: Link) -> Option<Origin> {
+	let Node::Match(matcher) = node_at(nodes, output) else {
+		return None;
+	};
+	let matcher = matcher.lock();
+	let mut ports = BTreeSet::new();
+	let branches = matcher
+		.branches
+		.iter()
+		.map(|branch| {
+			let branch = branch.lock();
+			let memory = branch.results().sources[usize::from(output.1)];
+			let origin = handed_on(&branch.nodes, &accesses_by_memory(&branch.nodes), access, memory)?;
+			origin.add_arguments(&mut ports);
+			Some(origin)
+		})
+		.collect::<Option<Vec<_>>>()?;
+	let arguments = ports
+		.into_iter()
+		.map(|port| Some((port, handed_on(nodes, accesses, access, matcher.arguments[usize::from(port)])?)))
+		.collect::<Option<BTreeMap<_, _>>>()?;
+	Some(Origin::Match { id: output.0, branches, arguments })
+}
+
+/// A value that holds the bytes, and whether a load of them would clear bits of it.
+#[derive(Clone, Copy)]
+struct Held {
+	value: Link,
+	unmasked: bool,
+}
+
+/// Makes the bytes of `origin` a value of its region, given those of the region's arguments.
+fn hold(nodes: &[Node], origin: &Origin, arguments: &BTreeMap<u16, Held>, mask: Option<i32>) -> Held {
+	match origin {
+		Origin::Here(Source::Load(load)) => Held { value: Link(*load, 0), unmasked: false },
+		Origin::Here(Source::Store(store)) => {
+			let Node::MemoryStore(store) = &nodes[index(*store)] else {
+				unreachable!("the walk found a store")
+			};
+			Held { value: store.source, unmasked: mask.is_some() }
+		}
+		Origin::Argument(port) => arguments[port],
+		Origin::Match { id, branches, arguments: outside } => {
+			let outside: Vec<(u16, Held)> =
+				outside.iter().map(|(port, origin)| (*port, hold(nodes, origin, arguments, mask))).collect();
+			let Node::Match(matcher) = &nodes[index(*id)] else {
+				unreachable!("the walk found a match")
+			};
+			let mut matcher = matcher.lock();
+			let output = matcher.result_count();
+			let mut inside = BTreeMap::new();
+			for (port, held) in outside {
+				let value = Link(Branch::ARGUMENTS_ID, matcher.argument_count());
+				matcher.arguments.push(held.value);
+				inside.insert(port, Held { value, ..held });
+			}
+			let argument_count = matcher.argument_count();
+			for (branch, origin) in matcher.branches.iter().zip(branches) {
+				let mut branch = branch.lock();
+				branch.set_argument_count(argument_count);
+				let held = hold(&branch.nodes, origin, &inside, mask);
+				let results = branch.nodes.pop().expect("a branch ends with its results");
+				let value = match mask {
+					Some(mask) if held.unmasked => masked_value(&mut branch.nodes, held.value, mask),
+					_ => held.value,
+				};
+				branch.nodes.push(results);
+				branch.results_mut().sources.push(value);
+			}
+			Held { value: Link(*id, output), unmasked: false }
+		}
+	}
+}
+
+fn masked_value(nodes: &mut Vec<Node>, value: Link, mask: i32) -> Link {
+	let mask = Node::add_i32_into(nodes, mask);
+	BinaryOperation::add_into(nodes, value, mask, Type::I32, BinaryOperator::And)
+}
+
+/// Forwards each load of bytes that every path through the matches before it defines. The value
+/// becomes an output of the match, as if each branch had returned what it left in memory.
+///
+/// # Panics
+///
+/// Panics if a node index does not fit in `u32`, which the graph never produces.
+pub fn forward_loads_out_of_matches(nodes: &mut [Node]) -> Simplified {
+	let accesses = accesses_by_memory(nodes);
+	// the loads of one output's bytes share a value
+	let mut held: HashMap<(Link, u32, i64, i64), Link> = HashMap::new();
+	let mut simplified = Simplified { changed: false, matches: Vec::new(), repeats: Vec::new() };
+	for id in 0..nodes.len() {
+		let Some((access, Kind::Load(mask))) = access_of(nodes, id) else {
+			continue;
+		};
+		let Walk::Output(output) = walk_back(nodes, &accesses, &access) else {
+			continue;
+		};
+		let bytes = (output, access.field, access.offset, access.width);
+		let value = if let Some(&value) = held.get(&bytes) {
+			value
+		} else {
+			let Some(origin) = origin_in_match(nodes, &accesses, &access, output) else {
+				continue;
+			};
+			let mut ports = BTreeSet::new();
+			origin.add_arguments(&mut ports);
+			if !ports.is_empty() {
+				continue;
+			}
+			let value = hold(nodes, &origin, &BTreeMap::new(), mask).value;
+			held.insert(bytes, value);
+			note_matches(nodes, &origin, &mut simplified.matches);
+			value
+		};
+		nodes[id] = forwarded(value, access.buffer);
+		simplified.changed = true;
+	}
+	simplified
+}
+
+/// Adds the matches of this region that `origin` goes through.
+fn note_matches(nodes: &[Node], origin: &Origin, matches: &mut Vec<Arc<Mutex<Match>>>) {
+	let Origin::Match { id, arguments, .. } = origin else {
+		return;
+	};
+	if let Node::Match(matcher) = &nodes[index(*id)] {
+		if !matches.iter().any(|noted| Arc::ptr_eq(noted, matcher)) {
+			matches.push(Arc::clone(matcher));
+		}
+	}
+	for origin in arguments.values() {
+		note_matches(nodes, origin, matches);
+	}
 }
 
 /// A branch load that reads its bytes straight from a branch argument.
@@ -637,7 +829,7 @@ pub fn eliminate_redundant_stores(nodes: &mut [Node]) -> bool {
 				_ => false,
 			},
 			Walk::Found(Source::Load(load)) => identity_source(nodes, value) == Link(load, 0),
-			Walk::Boundary(_) | Walk::Unknown => false,
+			Walk::Boundary(_) | Walk::Output(_) | Walk::Unknown => false,
 		};
 		if found {
 			redundant.push((id, access.buffer));
@@ -947,7 +1139,10 @@ mod tests {
 		region::Match,
 	};
 
-	use super::{eliminate_dead_stores, eliminate_redundant_stores, forward_loads, hoist_loads_from_branches, untie_dead_reads};
+	use super::{
+		eliminate_dead_stores, eliminate_redundant_stores, forward_loads, forward_loads_out_of_matches,
+		hoist_loads_from_branches, untie_dead_reads,
+	};
 
 	/// The lifter's access shape: buffer read, access, fence joining the memory value.
 	fn store(nodes: &mut Vec<Node>, memory: Link, offset: i32, value: Link, kind: StoreType) -> Link {
@@ -1060,16 +1255,53 @@ mod tests {
 
 	type Body = fn(&mut Vec<Node>, Link) -> Link;
 
-	/// An if/else on `memory`; each branch runs its body on the branch's memory argument.
-	fn branches(nodes: &mut Vec<Node>, memory: Link, on_false: Body, on_true: Body) {
+	/// An if/else on `memory`; each branch runs its body on the branch's memory argument. Returns the
+	/// memory after it.
+	fn branches(nodes: &mut Vec<Node>, memory: Link, on_false: Body, on_true: Body) -> Link {
 		let condition = Node::add_i32_into(nodes, 1);
-		let _ = Match::add_if_into(
+		let id = Match::add_if_into(
 			nodes,
 			alloc::vec![memory],
 			condition,
 			|inner, arguments| alloc::vec![on_false(inner, Link(arguments, 0))],
 			|inner, arguments| alloc::vec![on_true(inner, Link(arguments, 0))],
 		);
+		Link(id, 0)
+	}
+
+	fn write(inner: &mut Vec<Node>, memory: Link) -> Link {
+		let five = Node::add_i32_into(inner, 5);
+		store(inner, memory, 0x10, five, StoreType::I32_I16)
+	}
+
+	/// Whether a load after an if/else, whose branches run these on a memory, is forwarded.
+	fn forwards_out(nodes: &mut Vec<Node>, memory: Link, on_false: Body, on_true: Body) -> bool {
+		let after = branches(nodes, memory, on_false, on_true);
+		let (loaded, _) = load(nodes, after, 0x10, LoadType::I32_U16);
+		let changed = forward_loads_out_of_matches(nodes).changed;
+		assert_eq!(changed, !is_load(nodes, loaded));
+		changed
+	}
+
+	#[test]
+	fn forwards_out_of_branches_that_all_define_the_bytes() {
+		let (mut nodes, m0) = setup();
+		assert!(forwards_out(&mut nodes, m0, write, write));
+		let (mut nodes, m0) = setup();
+		assert!(forwards_out(&mut nodes, m0, read, |inner, memory| branches(inner, memory, write, read)));
+	}
+
+	#[test]
+	fn forwards_out_of_branches_past_a_branch_that_leaves_them() {
+		let (mut nodes, m0) = setup();
+		let m1 = write(&mut nodes, m0);
+		assert!(forwards_out(&mut nodes, m1, nothing, |inner, memory| branches(inner, memory, nothing, write)));
+	}
+
+	#[test]
+	fn keeps_a_load_of_bytes_a_path_does_not_define() {
+		let (mut nodes, m0) = setup();
+		assert!(!forwards_out(&mut nodes, m0, nothing, write));
 	}
 
 	fn nothing(_: &mut Vec<Node>, memory: Link) -> Link {

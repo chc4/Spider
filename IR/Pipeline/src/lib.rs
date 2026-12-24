@@ -84,11 +84,14 @@ impl Optimizer {
 		changed |= optimizations.hoist_loads_from_branches
 			&& memory_chain::hoist_loads_from_branches(region.nodes_mut());
 		let mut simplified = Vec::new();
+		if optimizations.forward_loads_out_of_matches {
+			simplified.push(memory_chain::forward_loads_out_of_matches(region.nodes_mut()));
+		}
 		if optimizations.canonicalize_conditions {
 			simplified.push(conditions::simplify(region));
 		}
 		if optimizations.simplify_known_bits {
-			simplified.push(known_bits::simplify(region));
+			simplified.push(known_bits::simplify(region, optimizations.fold_constant_outputs));
 		}
 		changed |= simplified.iter().any(|simplified| simplified.changed);
 		changed |= optimizations.eliminate_dead_stores

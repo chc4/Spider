@@ -305,25 +305,42 @@ pub struct Simplified {
 ///
 /// A nested region is optimized before the region around it, so the rewrites made in it here
 /// can leave work for its own passes: the regions it reports must be optimized again.
-pub fn simplify(region: &mut Region) -> Simplified {
+///
+/// `folds_outputs` is whether a match's or loop's output whose bits are all known becomes that
+/// constant, as a region's argument does.
+pub fn simplify(region: &mut Region, folds_outputs: bool) -> Simplified {
 	let unknown = vec![Bits::TOP; interpret::argument_count(region.nodes())];
 	let interpretation = interpret::interpret_local(&KnownBits, region, &unknown, &());
 	let facts = interpretation.region(region).expect("the region is interpreted");
-	simplify_with(region.nodes_mut(), facts, &interpretation)
+	simplify_with(region.nodes_mut(), facts, &interpretation, folds_outputs)
 }
 
-/// Replaces every use of a region argument whose bits are all known with that constant, so the
-/// region's passes see it as one (a constant passed into a match is the constant written in its
-/// branch). Whether any use changed.
-fn constant_arguments(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
+/// The links of a region's arguments, and with `outputs` those of the outputs of its matches and
+/// loops, whose bits are all known, each with its value.
+fn known_ports(nodes: &[Node], facts: &RegionFacts<KnownBits>, outputs: bool) -> Vec<(Link, u32)> {
+	// the arguments of every kind of region are node 0
+	let arguments = (Branch::ARGUMENTS_ID, interpret::argument_count(nodes));
+	let outputs = (0..).zip(nodes).filter(|_| outputs).filter_map(|(id, node)| match node {
+		Node::Match(matcher) => Some((id, matcher.lock().result_count().into())),
+		Node::Repeat(repeat) => Some((id, repeat.lock().result_count().into())),
+		_ => None,
+	});
+	iter::once(arguments)
+		.chain(outputs)
+		.flat_map(|(id, count)| (0..count).map(move |port| Link(id, u16::try_from(port).unwrap())))
+		.filter_map(|link| Some((link, facts.value(link).value()?)))
+		.collect()
+}
+
+/// Replaces every use of the links in `known` with their constants, so the region's passes see them
+/// as such (a constant passed into or out of a match is the constant written where it is used).
+/// Whether any use changed.
+fn constant_ports(nodes: &mut Vec<Node>, known: &[(Link, u32)]) -> bool {
 	let mut changed = false;
-	for (port, bits) in arguments.iter().enumerate() {
-		let Some(value) = bits.value() else { continue };
-		// the arguments of every kind of region are node 0
-		let argument = Link(Branch::ARGUMENTS_ID, u16::try_from(port).unwrap());
+	for &(port, value) in known {
 		let mut used = false;
 		for node in nodes.iter() {
-			node.for_each_outer(|link| used |= link == argument);
+			node.for_each_outer(|link| used |= link == port);
 		}
 		if !used {
 			continue;
@@ -331,7 +348,7 @@ fn constant_arguments(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 		let constant = Node::add_i32_into(nodes, value.cast_signed());
 		for node in nodes.iter_mut() {
 			node.for_each_mut_outer(|link| {
-				if *link == argument {
+				if *link == port {
 					*link = constant;
 				}
 			});
@@ -344,9 +361,8 @@ fn constant_arguments(nodes: &mut Vec<Node>, arguments: &[Bits]) -> bool {
 /// The rewrites of a region whose facts are `facts`, and of the regions nested in it, whose facts
 /// are in `interpretation`. Every fact is read before the first rewrite, since a rewrite appends
 /// nodes the facts do not cover.
-fn simplify_with(nodes: &mut Vec<Node>, facts: &RegionFacts<KnownBits>, interpretation: &Interpretation<KnownBits>) -> Simplified {
-	let ports = 0..u16::try_from(interpret::argument_count(nodes)).unwrap();
-	let arguments: Vec<Bits> = ports.map(|port| *facts.value(Link(Branch::ARGUMENTS_ID, port))).collect();
+fn simplify_with(nodes: &mut Vec<Node>, facts: &RegionFacts<KnownBits>, interpretation: &Interpretation<KnownBits>, folds_outputs: bool) -> Simplified {
+	let known = known_ports(nodes, facts, folds_outputs);
 	let mut rewrites: Vec<(usize, Rewrite)> = Vec::new();
 	// the matches and loops whose regions see an argument with known bits
 	let mut nested: Vec<usize> = Vec::new();
@@ -430,7 +446,7 @@ fn simplify_with(nodes: &mut Vec<Node>, facts: &RegionFacts<KnownBits>, interpre
 		changed = true;
 	}
 	// last, so that it also redirects the uses that the rewrites and conditions above made
-	changed |= constant_arguments(nodes, &arguments);
+	changed |= constant_ports(nodes, &known);
 	let (mut matches, mut repeats) = (Vec::new(), Vec::new());
 	for id in nested {
 		match &nodes[id] {
@@ -439,7 +455,7 @@ fn simplify_with(nodes: &mut Vec<Node>, facts: &RegionFacts<KnownBits>, interpre
 				for branch in &region.lock().branches {
 					let facts = interpretation.branch(branch).expect("a branch is interpreted");
 					let mut branch = branch.lock();
-					if simplify_with(&mut branch.nodes, facts, interpretation).changed {
+					if simplify_with(&mut branch.nodes, facts, interpretation, folds_outputs).changed {
 						identity::remove(&mut branch.nodes);
 						changed_here = true;
 					}
@@ -452,7 +468,7 @@ fn simplify_with(nodes: &mut Vec<Node>, facts: &RegionFacts<KnownBits>, interpre
 			Node::Repeat(region) => {
 				let facts = interpretation.repeat(region).expect("a loop's body is interpreted");
 				let mut repeat = region.lock();
-				if simplify_with(&mut repeat.nodes, facts, interpretation).changed {
+				if simplify_with(&mut repeat.nodes, facts, interpretation, folds_outputs).changed {
 					identity::remove(&mut repeat.nodes);
 					drop(repeat);
 					repeats.push(Arc::clone(region));
