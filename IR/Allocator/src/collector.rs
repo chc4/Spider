@@ -78,6 +78,8 @@ pub struct Collector {
 	// the same value
 	phis: Vec<(u32, u32, Vec<u32>)>,
 	repeat_phis: Vec<Vec<usize>>,
+	// whether the target keeps each output of each enclosing repeat
+	kept_carries: Vec<Vec<bool>>,
 	merge_points: u32,
 	match_points: Vec<u32>,
 	// values that hold a constant (a materialized constant, or a memory class's contents
@@ -127,6 +129,7 @@ impl Collector {
 			deferred_loads: Vec::new(),
 			phis: Vec::new(),
 			repeat_phis: Vec::new(),
+			kept_carries: Vec::new(),
 			merge_points: 0,
 			match_points: Vec::new(),
 			literals: Vec::new(),
@@ -418,9 +421,9 @@ impl Collector {
 		}
 	}
 
-	fn record_branch_results(&mut self, results: &branch::Results, sources_start: usize) {
-		for (column, &source) in results.sources.iter().enumerate() {
-			let value = self.read_port(source);
+	fn record_branch_results(&mut self, results: &branch::Results, sources_start: usize, kept: &[bool]) {
+		for (column, (&source, &is_kept)) in results.sources.iter().zip(kept).enumerate() {
+			let value = if is_kept { self.read_port(source) } else { value::NONE };
 
 			self.binding_stack[sources_start + column] = value;
 			self.branch_values.push(value);
@@ -434,6 +437,7 @@ impl Collector {
 		arguments_start: usize,
 		sources_start: usize,
 		entry_contents: &[u32],
+		kept: &[bool],
 	) {
 		let guard = arc.lock();
 		let saved_nodes = self.enter_region(&guard.nodes);
@@ -466,7 +470,7 @@ impl Collector {
 		}
 
 		self.walk_unbounded(policy, &guard.nodes);
-		self.record_branch_results(guard.results(), sources_start);
+		self.record_branch_results(guard.results(), sources_start, kept);
 		self.observe_contents();
 		self.branch_contents.extend_from_slice(&self.contents);
 
@@ -525,6 +529,7 @@ impl Collector {
 		nodes: &[Node],
 		id: u32,
 		matcher: &Match,
+		kept: &[bool],
 	) {
 		let node = &nodes[usize::try_from(id).unwrap()];
 		let result_count = usize::from(matcher.result_count());
@@ -536,6 +541,13 @@ impl Collector {
 		for column in 0..result_count {
 			let port = u16::try_from(column).unwrap();
 			let result = self.mint(policy.kind(node, port));
+
+			self.bind_port(Link(id, port), result);
+
+			if !kept[column] {
+				continue;
+			}
+
 			let incoming = (0..arm_count)
 				.map(|arm| self.branch_values[branch_values_start + arm * result_count + column])
 				.collect();
@@ -544,7 +556,6 @@ impl Collector {
 
 			self.phis.push((result, point, incoming));
 			self.record_branch_handoffs(arm_count, result_count, column, result);
-			self.bind_port(Link(id, port), result);
 		}
 
 		self.branch_values.truncate(branch_values_start);
@@ -570,6 +581,8 @@ impl Collector {
 			value::NONE,
 		);
 
+		let node = &nodes[usize::try_from(id).unwrap()];
+		let kept: Vec<bool> = (0..matcher.result_count()).map(|port| policy.keeps_output(node, port)).collect();
 		let entry_contents = self.contents.clone();
 		let contents_start = self.branch_contents.len();
 
@@ -584,7 +597,7 @@ impl Collector {
 		self.observe_contents();
 
 		for branch in &matcher.branches {
-			self.visit_branch(policy, branch, arguments_start, sources_start, &entry_contents);
+			self.visit_branch(policy, branch, arguments_start, sources_start, &entry_contents, &kept);
 		}
 
 		// the arms' final contents were read at this time: with memory classes, results
@@ -593,7 +606,7 @@ impl Collector {
 			self.clock += 1;
 		}
 
-		self.bind_match_results(policy, nodes, id, &matcher);
+		self.bind_match_results(policy, nodes, id, &matcher, &kept);
 		self.open_arm_ends.pop();
 		self.merge_contents(policy, contents_start, matcher.branches.len());
 		self.match_points.pop();
@@ -643,8 +656,16 @@ impl Collector {
 		let snapshot = if self.contents.is_empty() { 0 } else { self.snapshot_contents() };
 
 		for (port, &seed) in (0_u16..).zip(&repeat.arguments) {
-			let source = self.read_port(seed);
 			let carry = self.mint(policy.kind(node, port));
+
+			if !policy.keeps_output(node, port) {
+				self.binding_stack.push(carry);
+				self.phis.push((carry, self.merge_points, Vec::new()));
+
+				continue;
+			}
+
+			let source = self.read_port(seed);
 
 			self.copies.push((source, carry));
 			self.record_handoff(Handoff::LoopSeed, body, usize::from(port), source, carry, snapshot);
@@ -699,6 +720,7 @@ impl Collector {
 
 		self.carried_contents.push(carried);
 		self.repeat_phis.push((phis_start..self.phis.len()).collect());
+		self.kept_carries.push((0..guard.result_count()).map(|port| policy.keeps_output(node, port)).collect());
 		self.merge_points += 1;
 		self.clock += 1;
 
@@ -710,6 +732,7 @@ impl Collector {
 		self.body_regions.pop();
 		self.carried_contents.pop();
 		self.repeat_phis.pop();
+		self.kept_carries.pop();
 
 		drop(guard);
 
@@ -721,12 +744,16 @@ impl Collector {
 		self.binding_stack.truncate(carries_start);
 	}
 
-	fn record_repeat_rotation(&mut self, sources: &[Link]) {
+	fn record_repeat_rotation(&mut self, sources: &[Link], kept: &[bool]) {
 		let carries_base = self.binding_stack.len() - sources.len();
 		let body = self.body_regions.last().copied();
 		let snapshot = if self.contents.is_empty() { 0 } else { self.snapshot_contents() };
 
-		for (index, &source) in sources.iter().enumerate() {
+		for (index, (&source, &is_kept)) in sources.iter().zip(kept).enumerate() {
+			if !is_kept {
+				continue;
+			}
+
 			let carry = self.binding_stack[carries_base + index];
 			let producer = self.read_port(source);
 
@@ -755,7 +782,9 @@ impl Collector {
 	) {
 		self.observe(policy, nodes, results.condition);
 		self.observe_sources(policy, nodes, &results.sources);
-		self.record_repeat_rotation(&results.sources);
+		let kept = self.kept_carries.last().cloned().expect("a repeat's results are in a repeat");
+
+		self.record_repeat_rotation(&results.sources, &kept);
 
 		// the body's final contents rotate into the carried contents; after the loop
 		// the classes hold those final contents
@@ -912,6 +941,7 @@ impl Collector {
 		self.body_regions.clear();
 		self.phis.clear();
 		self.repeat_phis.clear();
+		self.kept_carries.clear();
 		self.merge_points = 0;
 		self.match_points.clear();
 		self.literals.clear();
