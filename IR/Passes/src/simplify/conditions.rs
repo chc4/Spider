@@ -218,10 +218,11 @@ impl Classes {
 		let &[condition, on_false, on_true] = sources else {
 			return None;
 		};
+		let (on_false, on_true) = (self.truth(on_false)?, self.truth(on_true)?);
 		if !is_choice(matcher) {
 			return None;
 		}
-		let (on_false, on_true) = match (self.truth(on_false)?, self.truth(on_true)?) {
+		let (on_false, on_true) = match (on_false, on_true) {
 			(Truth::Any, truth) | (truth, Truth::Any) => return Some(truth),
 			(Truth::Is(on_false), Truth::Is(on_true)) => (on_false, on_true),
 		};
@@ -1330,7 +1331,7 @@ impl Walk {
 	/// The constant or the expression to use for a value of a region, or `None` when it stays.
 	fn replacement(&mut self, link: Link, nodes: &[Node], outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> Option<Replacement> {
 		let class = outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
-		if self.classes.constant(class).is_some() {
+		if matches!(self.classes.get(class).definition, Definition::Constant(_) | Definition::Path(_)) {
 			return None;
 		}
 		if let Some(&(_, value)) = self.taken.iter().find(|&&(condition, _)| condition == class) {

@@ -1,4 +1,4 @@
-//! What the optimizer does to conditions, over generated programs: it keeps what a program returns,
+//! What the optimizer does to conditions and paths, over generated programs: it keeps what a program returns,
 //! and programs that write one condition in different ways become one graph.
 
 use std::sync::Arc;
@@ -6,9 +6,12 @@ use std::sync::Arc;
 use ir_graph::{
 	Link, Node, Region,
 	operation::integer::{BinaryOperation, BinaryOperator, CompareOperation, CompareOperator, Type},
-	region::{Function, Match, Repeat},
+	region::{Branch, Function, Match, Repeat},
 };
-use ir_passes::{catalog::Optimizations, simplify::conditions};
+use ir_passes::{
+	catalog::Optimizations,
+	simplify::{conditions, known_bits::Simplified},
+};
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 use parking_lot::Mutex;
 use proptest::prelude::*;
@@ -16,14 +19,19 @@ use proptest::prelude::*;
 /// The arguments of a generated program.
 const ARGUMENTS: u16 = 2;
 
+/// What a path that nothing reads evaluates to. It is the number of no arm.
+const UNREAD: i32 = -1;
+
 /// What an operand of a comparison is, in a program or in a graph.
 #[derive(Clone, Debug, PartialEq)]
 enum Term {
 	Argument(u16),
 	Constant(i32),
+	/// `None` where nothing reads it.
+	Path(Option<u16>),
 	Compare(CompareOperator, Box<Term>, Box<Term>),
 	Binary(BinaryOperator, Box<Term>, Box<Term>),
-	/// The first when the condition is 0.
+	/// The arm that the condition, an integer or a path, is the number of.
 	Select(Box<Term>, Vec<Term>),
 	/// Result `port` of a loop. The results and the condition to go on are of the body's arguments,
 	/// which are `initial` and then the results of the round before.
@@ -35,6 +43,7 @@ impl Term {
 		match self {
 			&Self::Argument(port) => arguments[usize::from(port)],
 			&Self::Constant(value) => value,
+			&Self::Path(path) => path.map_or(UNREAD, i32::from),
 			Self::Compare(operator, lhs, rhs) => {
 				let (lhs, rhs) = (lhs.eval(arguments), rhs.eval(arguments));
 				let unsigned = (lhs.cast_unsigned(), rhs.cast_unsigned());
@@ -76,11 +85,22 @@ impl Term {
 		}
 	}
 
+	/// Whether it gives a path, which only a condition reads.
+	fn is_path(&self) -> bool {
+		match self {
+			Self::Path(_) => true,
+			Self::Select(_, arms) => arms.iter().any(Self::is_path),
+			Self::Loop { results, port, .. } => results[usize::from(*port)].is_path(),
+			_ => false,
+		}
+	}
+
 	/// Adds the nodes that compute it to a region whose node `arguments` is its `count` arguments.
 	fn add(&self, nodes: &mut Vec<Node>, arguments: u32, count: u16) -> Link {
 		match self {
 			&Self::Argument(port) => Link(arguments, port),
 			&Self::Constant(value) => Node::add_i32_into(nodes, value),
+			&Self::Path(path) => Node::add_path_into(nodes, path),
 			Self::Compare(operator, lhs, rhs) => {
 				let (lhs, rhs) = (lhs.add(nodes, arguments, count), rhs.add(nodes, arguments, count));
 				CompareOperation::add_into(nodes, lhs, rhs, Type::I32, *operator)
@@ -90,16 +110,16 @@ impl Term {
 				BinaryOperation::add_into(nodes, lhs, rhs, Type::I32, *operator)
 			}
 			Self::Select(condition, arms) => {
+				let is_on_path = condition.is_path();
 				let condition = condition.add(nodes, arguments, count);
 				let passed = (0..count).map(|port| Link(arguments, port)).collect();
-				let [on_false, on_true] = arms.as_slice() else { panic!("a program's selects have two arms") };
-				let id = Match::add_if_into(
-					nodes,
-					passed,
-					condition,
-					|nodes, arguments| vec![on_false.add(nodes, arguments, count)],
-					|nodes, arguments| vec![on_true.add(nodes, arguments, count)],
-				);
+				let matcher = Match::create(passed, condition, |parent, count| {
+					let branch = |arm: &Self| Branch::create(parent.clone(), count, |nodes, arguments| vec![arm.add(nodes, arguments, count)]);
+					arms.iter().map(branch).collect()
+				});
+				matcher.lock().is_on_path = is_on_path;
+				let id = u32::try_from(nodes.len()).unwrap();
+				nodes.push(Node::Match(matcher));
 				Link(id, 0)
 			}
 			Self::Loop { initial, results, condition, port } => {
@@ -117,12 +137,18 @@ impl Term {
 	/// What a value of a region computes, given what the region's arguments are.
 	fn of(nodes: &[Node], link: Link, arguments: &[Self]) -> Self {
 		let of = |link| Box::new(Self::of(nodes, link, arguments));
+		let integer = |link| {
+			let operand = of(link);
+			assert!(!operand.is_path(), "an operation is of a path");
+			operand
+		};
 		match &nodes[usize::try_from(link.0).unwrap()] {
 			Node::FunctionArguments(_) | Node::BranchArguments(_) | Node::RepeatArguments(_) => arguments[usize::from(link.1)].clone(),
 			Node::Identity(identity) => Self::of(nodes, identity.sources[usize::from(link.1)], arguments),
 			&Node::I32(value) => Self::Constant(value),
-			Node::IntegerCompareOperation(compare) => Self::Compare(compare.operator, of(compare.lhs), of(compare.rhs)),
-			Node::IntegerBinaryOperation(binary) => Self::Binary(binary.operator, of(binary.lhs), of(binary.rhs)),
+			&Node::Path(path) => Self::Path(path),
+			Node::IntegerCompareOperation(compare) => Self::Compare(compare.operator, integer(compare.lhs), integer(compare.rhs)),
+			Node::IntegerBinaryOperation(binary) => Self::Binary(binary.operator, integer(binary.lhs), integer(binary.rhs)),
 			Node::Match(matcher) => {
 				let matcher = matcher.lock();
 				let passed: Vec<Self> = matcher.arguments.iter().map(|&argument| *of(argument)).collect();
@@ -130,7 +156,9 @@ impl Term {
 					let branch: parking_lot::MutexGuard<'_, ir_graph::region::Branch> = branch.lock();
 					Self::of(&branch.nodes, branch.results().sources[usize::from(link.1)], &passed)
 				};
-				Self::Select(of(matcher.condition), matcher.branches.iter().map(arm).collect())
+				let condition = of(matcher.condition);
+				assert_eq!(condition.is_path(), matcher.is_on_path, "a match knows what its condition is");
+				Self::Select(condition, matcher.branches.iter().map(arm).collect())
 			}
 			Node::Repeat(repeat) => {
 				let repeat = repeat.lock();
@@ -166,7 +194,7 @@ fn after_rewrites(program: &Term, rewrite_limit: usize) -> (Arc<Mutex<Function>>
 	let function = Function::create(ARGUMENTS, |nodes, arguments| vec![program.add(nodes, arguments, ARGUMENTS)]);
 	let configuration = OptimizationConfiguration { optimizations: Optimizations::all(), round_limit: ROUNDS, rewrite_limit };
 	let mut optimizer = Optimizer::new();
-	optimizer.run(&function, &configuration, &mut |_, _| false);
+	optimizer.run(&function, &configuration, &mut |_, _| Simplified::default());
 	(function, optimizer.rewrites().len())
 }
 
@@ -210,9 +238,64 @@ fn condition(arguments: u16) -> impl Strategy<Value = Term> {
 	})
 }
 
+/// The most paths that a generated choice is between.
+const PATHS: u16 = 4;
+
+/// Nested selects of paths below `count`.
+fn path(arguments: u16, count: u16) -> BoxedStrategy<Term> {
+	let leaf = (0..count).prop_map(|path| Term::Path(Some(path)));
+	leaf.prop_recursive(3, 8, 2, move |inner| {
+		(condition(arguments), inner.clone(), inner)
+			.prop_map(|(condition, on_false, on_true)| Term::Select(Box::new(condition), vec![on_false, on_true]))
+	})
+	.boxed()
+}
+
+/// A path that a loop, whose rounds are counted, chooses again in each round or leaves with. Before
+/// the first round there is none.
+fn path_of_loop(count: u16) -> BoxedStrategy<Term> {
+	let (round, chosen) = (ARGUMENTS, ARGUMENTS + 1);
+	(path(ARGUMENTS + 1, count), 1..=ROUNDS_OF_LOOP)
+		.prop_map(move |(path, rounds)| {
+			let arguments = (0..ARGUMENTS).map(Term::Argument);
+			let next = Term::Binary(BinaryOperator::Add, Box::new(Term::Argument(round)), Box::new(Term::Constant(1)));
+			let is_signed = true;
+			Term::Loop {
+				initial: arguments.clone().chain([Term::Constant(0), Term::Path(None)]).collect(),
+				results: arguments.chain([next.clone(), path]).collect(),
+				condition: Box::new(Term::Compare(CompareOperator::LessThan { is_signed }, Box::new(next), Box::new(Term::Constant(rounds)))),
+				port: chosen,
+			}
+		})
+		.boxed()
+}
+
+/// A match on a path that `path` makes, of arms that `arm` makes.
+fn dispatch(path: impl Fn(u16) -> BoxedStrategy<Term> + 'static, arm: BoxedStrategy<Term>) -> BoxedStrategy<Term> {
+	(2..=PATHS)
+		.prop_flat_map(move |count| (path(count), prop::collection::vec(arm.clone(), usize::from(count))))
+		.prop_map(|(path, arms)| Term::Select(Box::new(path), arms))
+		.boxed()
+}
+
+/// A path that is chosen only where a match on another one reads it.
+fn path_read_on_one_way(arguments: u16, arm: BoxedStrategy<Term>) -> BoxedStrategy<Term> {
+	let ways = (2..=PATHS).prop_flat_map(move |count| (path(arguments, count), prop::collection::vec(arm.clone(), usize::from(count) + 1)));
+	(condition(arguments), ways)
+		.prop_map(|(condition, (path, mut arms))| {
+			let unread = arms.pop().expect("an arm beside those of the path");
+			let choose = |on_false, on_true| Box::new(Term::Select(Box::new(condition.clone()), vec![on_false, on_true]));
+			let read = Term::Select(choose(Term::Path(None), path), arms);
+			Term::Select(choose(Term::Path(Some(0)), Term::Path(Some(1))), vec![unread, read])
+		})
+		.boxed()
+}
+
 /// Nested selects of constants, arguments, conditions and what `leaf` makes.
 fn selects(arguments: u16, leaf: BoxedStrategy<Term>) -> BoxedStrategy<Term> {
-	let leaf = prop_oneof![constant(), (0..arguments).prop_map(Term::Argument), condition(arguments), leaf];
+	let value = prop_oneof![constant(), (0..arguments).prop_map(Term::Argument), condition(arguments)].boxed();
+	let on_path = dispatch(move |count| path(arguments, count), value.clone());
+	let leaf = prop_oneof![3 => value.clone(), 1 => leaf, 1 => on_path, 1 => path_read_on_one_way(arguments, value)];
 	leaf.prop_recursive(3, 8, 2, move |inner| {
 		(condition(arguments), inner.clone(), inner)
 			.prop_map(|(condition, on_false, on_true)| Term::Select(Box::new(condition), vec![on_false, on_true]))
@@ -241,7 +324,8 @@ fn repeat() -> BoxedStrategy<Term> {
 }
 
 fn program() -> impl Strategy<Value = Term> {
-	selects(ARGUMENTS, repeat())
+	let after_loop = dispatch(path_of_loop, prop_oneof![constant(), condition(ARGUMENTS)].boxed());
+	selects(ARGUMENTS, prop_oneof![repeat(), after_loop].boxed())
 }
 
 /// The same condition written another way, as the choices say at each place.

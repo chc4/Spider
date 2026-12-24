@@ -798,7 +798,8 @@ impl Lowering<'_> {
 	fn lower(&mut self) -> Result<(), Error> {
 		let blocks = &self.module.functions[self.function].blocks;
 		let mut starts = Vec::with_capacity(blocks.len());
-		let mut edges: Vec<(u16, u16, usize)> = Vec::new();
+		// A jump can go to the function's first block, but not to the graph's entry.
+		let mut edges: Vec<(u16, u16, usize)> = alloc::vec![(self.code.add_basic_block(1), 0, 0)];
 
 		for block in blocks {
 			starts.push(self.code.next_block());

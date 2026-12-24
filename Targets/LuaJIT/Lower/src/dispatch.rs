@@ -6,16 +6,18 @@ use ir_graph::{
 	Link, Node, Region,
 	operation::{integer, number},
 };
-use ir_passes::catalog::{Optimization, Optimizations};
+use ir_passes::{
+	catalog::{Optimization, Optimizations},
+	simplify::known_bits::Simplified,
+};
 
 use crate::{
 	convert, f32 as lower_f32, f64 as lower_f64, i32 as lower_i32, i64 as lower_i64, memory,
 	replace, table, truncate,
 };
 
-/// Lowers every trivial node in the region, reporting whether anything changed.
-#[must_use = "propagate whether this pass changed the graph"]
-pub fn apply(region: &mut Region, optimizations: &Optimizations) -> bool {
+/// Lowers every trivial node in the region.
+pub fn apply(region: &mut Region, optimizations: &Optimizations) -> Simplified {
 	let nodes = region.nodes_mut();
 
 	let Ok(length) = u32::try_from(nodes.len()) else {
@@ -28,7 +30,7 @@ pub fn apply(region: &mut Region, optimizations: &Optimizations) -> bool {
 		changed |= lower_node(nodes, optimizations, identifier);
 	}
 
-	changed
+	Simplified::region(changed)
 }
 
 enum LoweringResult {

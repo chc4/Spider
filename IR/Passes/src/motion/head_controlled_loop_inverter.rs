@@ -15,7 +15,7 @@ use ir_graph::{
 	region::{Branch, Match, Repeat},
 };
 
-use crate::analysis::{RepeatMatchCorrelation, analyze_repeat_matches};
+use crate::analysis::{RepeatMatchCorrelation, analyze_repeat_matches, work::is_value};
 
 /// Own reusable working storage for head-controlled loop inversion.
 #[derive(Default)]
@@ -551,19 +551,7 @@ fn replace_repeat(
 /// Whether the branch that repeats the loop does something. Where it does not, what the loop does is
 /// the same on both sides of its test, and inversion would only copy an iteration out in front.
 fn has_repetition_body(repeat: &Repeat, correlation: RepeatMatchCorrelation) -> bool {
-	let is_wiring = |node: &Node| {
-		matches!(
-			node,
-			Node::BranchArguments(_)
-				| Node::BranchResults(_)
-				| Node::Identity(_)
-				| Node::Fence(_)
-				| Node::Path(_)
-				| Node::I32(_) | Node::I64(_)
-				| Node::F32(_) | Node::F64(_)
-				| Node::Null
-		)
-	};
+	let is_wiring = |node: &Node| is_value(node) || matches!(node, Node::Fence(_));
 	let position = usize::try_from(correlation.match_identifier()).unwrap();
 	let Node::Match(matcher) = &repeat.nodes[position] else {
 		unreachable!()

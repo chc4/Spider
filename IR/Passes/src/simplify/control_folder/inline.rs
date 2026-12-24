@@ -3,7 +3,7 @@ use core::mem;
 use ir_graph::{Link, Node, operation::Identity};
 
 pub fn inline_once(nodes: &mut Vec<Node>, id: usize, body: Vec<Node>, inputs: &[Link]) {
-	debug_assert!(
+	assert!(
 		matches!(
 			body.last(),
 			Some(Node::BranchResults(_) | Node::RepeatResults(_))

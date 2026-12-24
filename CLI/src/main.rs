@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 
 use ir_graph::region::Function;
 use ir_passes::normalize::paths;
+use ir_passes::simplify::known_bits::Simplified;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 
 use self::arguments::{Arguments, Command, CompileArguments, RuntimeTarget, Source, Target};
@@ -40,7 +41,7 @@ fn build_root(
 	match target {
 		Target::Luau => optimizer.run(&root, configuration, &mut luau_lower::apply),
 		Target::LuaJIT => optimizer.run(&root, configuration, &mut luajit_lower::apply),
-		Target::Json => optimizer.run(&root, configuration, &mut |_, _| false),
+		Target::Json => optimizer.run(&root, configuration, &mut |_, _| Simplified::default()),
 	}
 
 	root

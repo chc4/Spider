@@ -132,7 +132,7 @@ impl Optimizer {
 			return (changed, simplified);
 		}
 		pass!(optimization_stages.control_folder, "control-folder", |_, region| {
-			control_folder::run(region.nodes_mut(), optimizations)
+			nested(control_folder::run(region.nodes_mut(), optimizations))
 		});
 		pass!(optimizations.move_invariant_ports, "invariant-port-mover", |this, region| {
 			this.invariant_port_mover.run(region.nodes_mut())
@@ -188,7 +188,7 @@ impl Optimizer {
 		simplified: &known_bits::Simplified,
 		configuration: &OptimizationConfiguration,
 		optimization_stages: OptimizationStages,
-		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> bool,
+		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> known_bits::Simplified,
 	) {
 		let mut visit = |mut region: Region| {
 			self.optimize_region(&mut region, configuration, optimization_stages, lower_target_nodes);
@@ -207,7 +207,7 @@ impl Optimizer {
 		region: &mut Region,
 		configuration: &OptimizationConfiguration,
 		optimization_stages: OptimizationStages,
-		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> bool,
+		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> known_bits::Simplified,
 	) {
 		for _ in 0..configuration.round_limit {
 			let (changed, simplified) = self.run_generic_round(region, configuration, optimization_stages);
@@ -219,10 +219,13 @@ impl Optimizer {
 				continue;
 			}
 
+			let mut lowered = known_bits::Simplified::default();
 			if optimization_stages.target_lowering
 				&& self.rewrite(region, configuration, "target-lowering", |_, region| {
-					lower_target_nodes(region, &configuration.optimizations)
+					lowered = lower_target_nodes(region, &configuration.optimizations);
+					lowered.changed
 				}) {
+				self.reoptimize_nested(&lowered, configuration, optimization_stages, lower_target_nodes);
 				identity::remove(region.nodes_mut());
 				continue;
 			}
@@ -311,12 +314,13 @@ impl Optimizer {
 	}
 
 	/// Optimize every region in the complete function tree, deepest first.
-	/// Run target lowering only after selected generic rewrites settle.
+	/// Run target lowering only after selected generic rewrites settle. It is given each region, and
+	/// reports the nested regions that it lowers along with one.
 	pub fn run(
 		&mut self,
 		function: &Arc<Mutex<Function>>,
 		configuration: &OptimizationConfiguration,
-		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> bool,
+		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> known_bits::Simplified,
 	) {
 		self.rewrites.clear();
 		let optimization_stages = configuration.optimizations.stages();

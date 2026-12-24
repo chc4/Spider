@@ -15,6 +15,8 @@ pub mod repeat;
 pub use self::{branch::Branch, function::Function, matcher::Match, repeat::Repeat};
 
 fn duplicate_body(source: &[Node], results_index: usize, target: &mut Vec<Node>) {
+	assert_eq!(results_index + 1, source.len(), "the results must be the last node of a region that is copied");
+
 	stacker::maybe_grow(0x1_0000, 0x10_0000, || {
 		for node in &source[1..results_index] {
 			let operation = node.duplicate_operation();

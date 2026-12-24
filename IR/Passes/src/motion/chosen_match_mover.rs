@@ -27,7 +27,7 @@ use crate::{
 		work::{is_test, is_value},
 	},
 	simplify::{
-		control_folder::inline::inline_once,
+		control_folder::{self, inline::inline_once},
 		known_bits::{self, Bits, Simplified},
 		memory_chain::live_nodes,
 	},
@@ -57,12 +57,7 @@ fn depends_on(nodes: &[Node], link: Link, id: u32) -> bool {
 
 /// The path or the integer that is written at `link`.
 fn constant_at(nodes: &[Node], link: Link) -> Option<u32> {
-	match nodes[index(identity_source(nodes, link).0)] {
-		// Nothing runs with a path that is never given, so any path will do.
-		Node::Path(path) => Some(path.unwrap_or(0).into()),
-		Node::I32(value) => Some(value.cast_unsigned()),
-		_ => None,
-	}
+	control_folder::constant_at(nodes, link).map(i32::cast_unsigned)
 }
 
 /// A value that the condition of a match is computed from.
@@ -265,27 +260,32 @@ impl Moved<'_> {
 		(self.condition.value(&known), known)
 	}
 
-	/// The match before this one that gives a value its condition is computed from.
-	fn earlier(&self, nodes: &[Node], inputs: &[Option<Link>]) -> Option<Earlier> {
+	/// The matches before this one that give a value its condition is computed from.
+	fn earlier(&self, nodes: &[Node], inputs: &[Option<Link>]) -> impl Iterator<Item = Earlier> {
 		inputs[self.matcher.arguments.len()..]
 			.iter()
 			.flatten()
-			.find_map(|&link| Earlier::of(nodes, identity_source(nodes, link).0, inputs))
+			.filter_map(|&link| Earlier::of(nodes, identity_source(nodes, link).0, inputs))
+	}
+
+	/// The places at the ends of the branches of `earlier`.
+	fn places_in(&self, earlier: &Earlier, places: &mut Vec<Place>) {
+		for branch in &earlier.matcher.lock().branches {
+			let branch = branch.lock();
+			let sources = &branch.results().sources;
+			let inputs: Vec<_> = earlier.outputs.iter().map(|&port| Some(sources[usize::from(port?)])).collect();
+
+			self.add_places(&branch.nodes, &inputs, places);
+		}
 	}
 
 	fn add_places(&self, nodes: &[Node], inputs: &[Option<Link>], places: &mut Vec<Place>) {
 		let (taken, mut arguments) = self.taken(nodes, inputs);
 
 		if taken.is_none()
-			&& let Some(Earlier { matcher, outputs, .. }) = self.earlier(nodes, inputs)
+			&& let Some(earlier) = self.earlier(nodes, inputs).next()
 		{
-			for branch in &matcher.lock().branches {
-				let branch = branch.lock();
-				let sources = &branch.results().sources;
-				let inputs: Vec<_> = outputs.iter().map(|&port| Some(sources[usize::from(port?)])).collect();
-
-				self.add_places(&branch.nodes, &inputs, places);
-			}
+			self.places_in(&earlier, places);
 		} else {
 			arguments.truncate(self.matcher.arguments.len());
 			places.push(Place { taken, arguments });
@@ -299,7 +299,7 @@ impl Moved<'_> {
 
 		if let (Some(taken), _) = self.taken(nodes, &known) {
 			copy_branch(nodes, &self.matcher.branches[index(taken)], arguments)
-		} else if let Some(earlier) = self.earlier(nodes, &known) {
+		} else if let Some(earlier) = self.earlier(nodes, &known).next() {
 			earlier.extend(nodes, inputs, |_, nodes, inputs| self.put(nodes, inputs))
 		} else {
 			let copy = self.matcher.duplicate();
@@ -405,17 +405,18 @@ fn branch_copies_work(nodes: &[Node], arguments: &[&[Option<u32>]]) -> bool {
 /// The match that `moved` can move into without copying work, if what the match leaves decides it.
 fn deciding(nodes: &[Node], moved: &Moved<'_>, inputs: &[Link]) -> Option<Earlier> {
 	let inputs: Vec<_> = inputs.iter().copied().map(Some).collect();
-	let earlier = moved.earlier(nodes, &inputs)?;
-	let mut places = Vec::new();
 
-	moved.add_places(nodes, &inputs, &mut places);
+	moved.earlier(nodes, &inputs).find(|earlier| {
+		let mut places = Vec::new();
 
-	let mut taken = places.iter().filter_map(|place| place.taken).peekable();
+		moved.places_in(earlier, &mut places);
 
-	(taken.peek().is_some()
-		&& taken.all(|taken| index(taken) < moved.matcher.branches.len())
-		&& !match_copies_work(moved.matcher, &places))
-	.then_some(earlier)
+		let mut taken = places.iter().filter_map(|place| place.taken).peekable();
+
+		taken.peek().is_some()
+			&& taken.all(|taken| index(taken) < moved.matcher.branches.len())
+			&& !match_copies_work(moved.matcher, &places)
+	})
 }
 
 /// Moves one match, since the regions that it goes into must be put in order before the next.
@@ -439,7 +440,7 @@ pub fn run(nodes: &mut Vec<Node>) -> Simplified {
 			let Some(earlier) = deciding(nodes, &moved, &inputs) else {
 				continue;
 			};
-			let sources = moved.put(nodes, &inputs);
+			let sources = earlier.extend(nodes, &inputs, |_, nodes, inputs| moved.put(nodes, inputs));
 
 			(earlier, sources)
 		};

@@ -70,8 +70,11 @@ pub fn fold_match(nodes: &mut Vec<Node>, id: usize) -> bool {
 
 	if let Some(path) = choice.only_path() {
 		matcher.condition = Node::add_path_into(nodes, Some(path));
-	} else if choice.is_one_to_one() {
-		matcher.branches = choice.paths.iter().map(|&path| Arc::clone(&matcher.branches[usize::from(path)])).collect();
+	} else if choice.is_one_to_one()
+		// A path that the match has no branch for reaches it only where it is not read.
+		&& let Some(branches) = choice.paths.iter().map(|&path| matcher.branches.get(usize::from(path)).cloned()).collect()
+	{
+		matcher.branches = branches;
 		matcher.condition = choice.condition;
 		matcher.is_on_path = choice.is_on_path;
 	} else {
@@ -83,31 +86,28 @@ pub fn fold_match(nodes: &mut Vec<Node>, id: usize) -> bool {
 
 /// Repeats a loop by the condition that chose whether it goes on.
 #[must_use = "propagate whether this pass changed the graph"]
-pub fn fold_repeat(nodes: &[Node], id: usize) -> bool {
-	let Node::Repeat(repeat) = &nodes[id] else {
-		return false;
-	};
-	let mut repeat = repeat.lock();
+pub fn fold_repeat(repeat: &mut Repeat) -> bool {
 	let Some(choice) = Choice::of(&repeat.nodes, repeat.results().condition) else {
 		return false;
 	};
 	let add = |repeat: &mut Repeat, node: Node| {
-		// The results stay the last node.
+		// The results stay the last node, so no link in the body moves.
+		assert_eq!(repeat.results_index() + 1, repeat.nodes.len(), "the results must be a loop's last node");
 		let position = repeat.results_index();
 		repeat.nodes.insert(position, node);
 		Link(u32::try_from(position).unwrap(), 0)
 	};
 
 	let condition = if let Some(path) = choice.only_path() {
-		add(&mut repeat, Node::Path(Some(path)))
+		add(repeat, Node::Path(Some(path)))
 	} else if let [0, _] = choice.paths[..] {
 		choice.condition
 	} else if let [_, 0] = choice.paths[..]
 		&& !choice.is_on_path
 	{
-		let zero = add(&mut repeat, Node::I32(0));
+		let zero = add(repeat, Node::I32(0));
 		let compare = CompareOperation { lhs: choice.condition, rhs: zero, kind: Type::I32, operator: CompareOperator::Equal };
-		add(&mut repeat, Node::IntegerCompareOperation(compare))
+		add(repeat, Node::IntegerCompareOperation(compare))
 	} else {
 		return false;
 	};

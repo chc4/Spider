@@ -301,6 +301,13 @@ pub struct Simplified {
 	pub repeats: Vec<Arc<Mutex<Repeat>>>,
 }
 
+impl Simplified {
+	/// What a pass changed that rewrites the nodes of the region alone.
+	pub const fn region(changed: bool) -> Self {
+		Self { changed, matches: Vec::new(), repeats: Vec::new() }
+	}
+}
+
 /// Applies the known-bits rewrites to a region and to the regions nested in it, which see their
 /// arguments' facts.
 ///

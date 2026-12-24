@@ -15,7 +15,7 @@ use ir_graph::{
 	tracer::identity_source,
 };
 
-use super::{common_node_eliminator::Signature, known_bits::Simplified};
+use super::{common_node_eliminator::Signature, known_bits::Simplified, memory_chain::live_nodes};
 use crate::{analysis::interpret::order, normalize::identity};
 
 /// A path that a node takes: one that is chosen there, or that of an argument or an output.
@@ -186,7 +186,10 @@ impl Walk {
 
 		self.depth += 1;
 
-		for id in order(nodes) {
+		// What nothing uses does not keep a path's number.
+		let live = live_nodes(nodes);
+
+		for id in order(nodes).into_iter().filter(|&id| live[id]) {
 			let output = u32::try_from(id).unwrap();
 
 			match &nodes[id] {

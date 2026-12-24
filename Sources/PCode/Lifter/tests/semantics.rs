@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 
 use ir_graph::{Node, operation::Apply, region::Function as Region};
 use ir_passes::catalog::Optimizations;
+use ir_passes::simplify::known_bits::Simplified;
 use ir_passes::normalize::paths;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 use p_code_lifter::{
@@ -62,7 +63,7 @@ fn returned(module: &Module) -> Vec<Option<u32>> {
 	paths::into_integers(&lifted.root);
 	let configuration = OptimizationConfiguration::with_maximum_rounds(Optimizations::all());
 
-	Optimizer::new().run(&lifted.root, &configuration, &mut |_, _| false);
+	Optimizer::new().run(&lifted.root, &configuration, &mut |_, _| Simplified::default());
 
 	lifted.functions.iter().map(constant_result).collect()
 }
@@ -449,7 +450,7 @@ fn a_user_defined_op_calls_its_import_with_its_inputs() {
 	paths::into_integers(&lifted.root);
 	let configuration = OptimizationConfiguration::with_maximum_rounds(Optimizations::all());
 
-	Optimizer::new().run(&lifted.root, &configuration, &mut |_, _| false);
+	Optimizer::new().run(&lifted.root, &configuration, &mut |_, _| Simplified::default());
 
 	assert!(constant_result(&lifted.functions[0]).is_none());
 

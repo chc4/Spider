@@ -64,8 +64,14 @@ impl ControlFlowStructurer {
 		self.branch.run(graph, entry, exit);
 	}
 
-	/// Runs the full restructuring pipeline on the graph, whose `entry` has no predecessors.
+	/// Runs the full restructuring pipeline on the graph.
+	///
+	/// # Panics
+	///
+	/// Panics if `entry` has a predecessor.
 	pub fn run(&mut self, graph: &mut ControlFlowGraph, entry: u16, exit: u16) {
+		assert!(graph.predecessors(entry).next().is_none(), "nothing may jump to the entry of a function");
+
 		self.handle_repeats(graph, entry, exit);
 		self.handle_exits(graph, entry, exit);
 		self.disable_repeats(graph);
