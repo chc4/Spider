@@ -235,6 +235,8 @@ impl Optimizer {
 	}
 
 	fn finalize(&mut self, region: &mut Region) {
+		// One that passes on several values would keep all of them for any of them.
+		identity::remove(region.nodes_mut());
 		identity::insert(region);
 		self.constant_isolator.run(region.nodes_mut());
 		self.topological_compactor.run(region);

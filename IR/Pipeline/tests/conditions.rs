@@ -7,9 +7,11 @@ use ir_graph::{
 	Link, Node, Region,
 	operation::integer::{BinaryOperation, BinaryOperator, CompareOperation, CompareOperator, Type},
 	region::{Branch, Function, Match, Repeat},
+	region_driver,
 };
 use ir_passes::{
 	catalog::Optimizations,
+	normalize::{DeadPortEliminator, TopologicalCompactor, identity},
 	simplify::{conditions, known_bits::Simplified},
 };
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
@@ -416,6 +418,20 @@ proptest! {
 		let before = term(&function);
 		let changed = conditions::simplify(&mut Region::Function(Mutex::lock_arc(&function))).changed;
 		prop_assert!(!changed, "{:?} becomes {:?}", before, term(&function));
+	}
+
+	#[test]
+	fn a_region_is_given_only_what_it_uses(program in program()) {
+		let function = after_passes(&program);
+		let mut trimmed = false;
+
+		region_driver::run_function(&function, &mut |mut region| {
+			identity::remove(region.nodes_mut());
+			TopologicalCompactor::new().run(&mut region);
+			trimmed |= DeadPortEliminator::new().run(region.nodes_mut());
+		});
+
+		prop_assert!(!trimmed);
 	}
 
 	#[test]
