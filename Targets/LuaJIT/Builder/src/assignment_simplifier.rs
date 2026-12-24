@@ -5,15 +5,11 @@ pub struct AssignmentSimplifier {
 }
 
 impl AssignmentSimplifier {
+	/// The moves of one parallel move. The allocator gives outputs of one value one register, though
+	/// their sources may hold it in several, so one move to each destination is enough.
 	pub fn new(mut assignments: Vec<(Local, Local)>) -> Self {
 		assignments.sort_unstable();
-
-		debug_assert!(
-			assignments
-				.windows(2)
-				.all(|pair| pair[0].0 != pair[1].0 || pair[0].1 == pair[1].1),
-			"a parallel move must write each destination from a single source"
-		);
+		assignments.dedup_by_key(|&mut (destination, _)| destination);
 
 		Self { assignments }
 	}

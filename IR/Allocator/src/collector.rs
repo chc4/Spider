@@ -47,11 +47,18 @@ fn subtract(start: u32, end: u32, mut holes: Vec<(u32, u32)>) -> Vec<(u32, u32)>
 	runs
 }
 
+/// An integer constant. Constants of different types are different values, however equal their numbers.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Literal {
+	I32(i32),
+	I64(i64),
+}
+
 // The literal an integer constant node produces.
-fn literal(node: &Node) -> Option<i64> {
+fn literal(node: &Node) -> Option<Literal> {
 	match node {
-		Node::I32(value) => Some(i64::from(*value)),
-		Node::I64(value) => Some(*value),
+		Node::I32(value) => Some(Literal::I32(*value)),
+		Node::I64(value) => Some(Literal::I64(*value)),
 		_ => None,
 	}
 }
@@ -82,7 +89,7 @@ pub struct Collector {
 	match_points: Vec<u32>,
 	// values that hold a constant (a materialized constant, or a memory class's contents
 	// stored from one), by its literal: the same value wherever it was written
-	literals: Vec<(u32, i64)>,
+	literals: Vec<(u32, Literal)>,
 	// arm-exact liveness: every observation (value, time), and each match's span and its
 	// arms' spans (the arms are laid out one after another, but a value whose last use is
 	// inside the match is live only in the arms that read it)
@@ -858,7 +865,7 @@ impl Collector {
 			.collect()
 	}
 
-	pub fn literals(&self) -> &[(u32, i64)] {
+	pub fn literals(&self) -> &[(u32, Literal)] {
 		&self.literals
 	}
 

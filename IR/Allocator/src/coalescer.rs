@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
-use crate::{classes::Classes, policy::Policy, value};
+use crate::{classes::Classes, collector::Literal, policy::Policy, value};
 
 const UNSET: u32 = u32::MAX - 1;
 const CONFLICTED: u32 = u32::MAX;
@@ -44,7 +44,7 @@ impl Coalescer {
 		classes: &mut Classes,
 		copies: &[(u32, u32)],
 		phis: &[(u32, u32, Vec<u32>)],
-		literals: &[(u32, i64)],
+		literals: &[(u32, Literal)],
 	) {
 		self.unify(classes, copies);
 
@@ -135,7 +135,7 @@ impl Coalescer {
 		count: usize,
 		copies: &[(u32, u32)],
 		phis: &[(u32, u32, Vec<u32>)],
-		literals: &[(u32, i64)],
+		literals: &[(u32, Literal)],
 	) -> Vec<u32> {
 		let mut copies = copies.to_vec();
 		let mut phis = phis.to_vec();
@@ -177,12 +177,12 @@ impl Coalescer {
 		count: usize,
 		copies: &[(u32, u32)],
 		phis: &[(u32, u32, Vec<u32>)],
-		literals: &[(u32, i64)],
+		literals: &[(u32, Literal)],
 	) -> Vec<u32> {
 		let mut number: Vec<u32> = (0..u32::try_from(count).unwrap()).collect();
 
 		// one number per literal, whichever node or store wrote it
-		let mut by_literal: Vec<(i64, u32)> = literals.iter().map(|&(value, literal)| (literal, value)).collect();
+		let mut by_literal: Vec<(Literal, u32)> = literals.iter().map(|&(value, literal)| (literal, value)).collect();
 
 		by_literal.sort_unstable();
 
@@ -279,7 +279,7 @@ impl Coalescer {
 		classes: &mut Classes,
 		copies: &[(u32, u32)],
 		phis: &[(u32, u32, Vec<u32>)],
-		literals: &[(u32, i64)],
+		literals: &[(u32, Literal)],
 	) {
 		let number = Self::value_numbers(classes.len(), copies, phis, literals);
 		let mut keyed: Vec<(u32, u32, u32)> = (0..u32::try_from(classes.len()).unwrap())
@@ -341,7 +341,7 @@ impl Coalescer {
 		classes: &mut Classes,
 		copies: &[(u32, u32)],
 		phis: &[(u32, u32, Vec<u32>)],
-		literals: &[(u32, i64)],
+		literals: &[(u32, Literal)],
 	) -> bool {
 		let number = Self::value_numbers(classes.len(), copies, phis, literals);
 		let mut keyed: Vec<(u32, u32)> = phis.iter().map(|(phi, _, _)| (number[usize::try_from(*phi).unwrap()], *phi)).collect();
