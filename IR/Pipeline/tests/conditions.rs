@@ -11,6 +11,7 @@ use ir_graph::{
 };
 use ir_passes::{
 	catalog::Optimizations,
+	motion::InvariantPortMover,
 	normalize::{DeadPortEliminator, TopologicalCompactor, identity},
 	simplify::{conditions, known_bits::Simplified},
 };
@@ -84,6 +85,23 @@ impl Term {
 					}
 				}
 				panic!("the loops of programs end");
+			}
+		}
+	}
+
+	/// It with each argument read from one of two places that are `count` apart.
+	fn reading_either(&self, count: u16, choices: &mut impl Iterator<Item = bool>) -> Self {
+		let mut either = |term: &Self| Box::new(term.reading_either(count, choices));
+		match self {
+			&Self::Argument(port) => Self::Argument(if choices.next().expect("there are choices enough") { port + count } else { port }),
+			Self::Constant(_) | Self::Path(_) => self.clone(),
+			Self::Compare(operator, lhs, rhs) => Self::Compare(*operator, either(lhs), either(rhs)),
+			Self::Binary(operator, lhs, rhs) => Self::Binary(*operator, either(lhs), either(rhs)),
+			Self::Select(condition, arms) => Self::Select(either(condition), arms.iter().map(|arm| *either(arm)).collect()),
+			// Only what a loop starts with is of the arguments around it.
+			Self::Loop { initial, results, condition, port } => {
+				let initial = initial.iter().map(|initial| *either(initial)).collect();
+				Self::Loop { initial, results: results.clone(), condition: condition.clone(), port: *port }
 			}
 		}
 	}
@@ -192,9 +210,13 @@ fn after_passes(program: &Term) -> Arc<Mutex<Function>> {
 	after_rewrites(program, usize::MAX).0
 }
 
+fn built(program: &Term) -> Arc<Mutex<Function>> {
+	Function::create(ARGUMENTS, |nodes, arguments| vec![program.add(nodes, arguments, ARGUMENTS)])
+}
+
 /// A program after no more than `rewrite_limit` rewrites, and how many there were.
 fn after_rewrites(program: &Term, rewrite_limit: usize) -> (Arc<Mutex<Function>>, usize) {
-	let function = Function::create(ARGUMENTS, |nodes, arguments| vec![program.add(nodes, arguments, ARGUMENTS)]);
+	let function = built(program);
 	let count = run(&function, rewrite_limit);
 	(function, count)
 }
@@ -342,6 +364,28 @@ fn repeat() -> BoxedStrategy<Term> {
 		.boxed()
 }
 
+/// A loop whose carries are each there twice, with `choices` of which one is read. Both are handed on as one
+/// value. It returns what the loop returns.
+fn carried_twice(repeat: &Term, choices: &mut impl Iterator<Item = bool>) -> Term {
+	let Term::Loop { initial, results, condition, port } = repeat else { panic!("only a loop has carries") };
+	let count = u16::try_from(initial.len()).unwrap();
+	let twice = |terms: &[Term]| terms.iter().chain(terms).cloned().collect();
+	let results: Vec<Term> = results.iter().map(|result| result.reading_either(count, choices)).collect();
+	let condition = Box::new(condition.reading_either(count, choices));
+	Term::Loop { initial: twice(initial), results: twice(&results), condition, port: *port }
+}
+
+/// How many values the loops of a function carry.
+fn carry_count(function: &Arc<Mutex<Function>>) -> u16 {
+	let mut count = 0;
+	region_driver::run_function(function, &mut |region| {
+		if let Region::Repeat(repeat) = region {
+			count += repeat.argument_count();
+		}
+	});
+	count
+}
+
 fn program() -> impl Strategy<Value = Term> {
 	let after_loop = dispatch(path_of_loop, prop_oneof![constant(), condition(ARGUMENTS)].boxed());
 	selects(ARGUMENTS, prop_oneof![repeat(), after_loop].boxed())
@@ -482,6 +526,97 @@ proptest! {
 		});
 		run(&jumps, usize::MAX);
 		prop_assert_eq!(term(&jumps), optimized(&whole));
+	}
+
+	#[test]
+	fn a_value_that_a_loop_carries_twice_is_carried_once(repeat in repeat(), choices in prop::collection::vec(any::<bool>(), 64)) {
+		let twice = carried_twice(&repeat, &mut choices.into_iter().cycle());
+		let [once, twice] = [&repeat, &twice].map(after_passes);
+		prop_assert_eq!(carry_count(&once), carry_count(&twice));
+		for arguments in inputs() {
+			prop_assert_eq!(term(&once).eval(&arguments), term(&twice).eval(&arguments));
+		}
+	}
+
+	#[test]
+	fn a_value_from_the_round_before_is_not_that_of_this_round(repeat in repeat(), start in 0..ARGUMENTS, late in any::<prop::sample::Index>(), divisor in 2..9) {
+		let Term::Loop { mut initial, mut results, condition, .. } = repeat else { panic!("only a loop has carries") };
+		let count = u16::try_from(initial.len()).unwrap();
+		let late = u16::try_from(late.index(initial.len())).unwrap();
+		let operator = BinaryOperator::Divide { is_signed: false };
+		initial.extend([Term::Argument(start), Term::Constant(0)]);
+		results.extend([
+			Term::Argument(late),
+			Term::Binary(operator, Box::new(Term::Argument(count)), Box::new(Term::Constant(divisor))),
+		]);
+		let program = Term::Loop { initial, results, condition, port: count + 1 };
+		// The other passes put identities between the values of a loop, so the pass is also run without them.
+		let moved = built(&program);
+		let mut mover = InvariantPortMover::new();
+		region_driver::run_function(&moved, &mut |mut region| {
+			let _ = mover.run(region.nodes_mut());
+		});
+		let [moved, optimized] = [term(&moved), optimized(&program)];
+		for arguments in inputs() {
+			let expected = program.eval(&arguments);
+			prop_assert_eq!(&expected, &moved.eval(&arguments));
+			prop_assert_eq!(&expected, &optimized.eval(&arguments));
+		}
+	}
+
+	#[test]
+	fn a_path_that_stands_for_a_number_is_the_number(
+		test in condition(ARGUMENTS), swapped in any::<bool>(), number in 0..ARGUMENTS, first in work(ARGUMENTS), second in work(ARGUMENTS)
+	) {
+		let choose = |fixed, open| {
+			let places = if swapped { vec![open, fixed] } else { vec![fixed, open] };
+			let chosen = Term::Select(Box::new(test.clone()), places);
+			optimized(&Term::Select(Box::new(chosen), vec![first.clone(), second.clone()]))
+		};
+		let number = Term::Argument(number);
+		let path = Term::Select(Box::new(number.clone()), vec![Term::Path(Some(0)), Term::Path(Some(1))]);
+		prop_assert_eq!(choose(Term::Constant(0), number), choose(Term::Path(Some(0)), path));
+	}
+
+	#[test]
+	fn a_path_that_a_loop_takes_from_a_number_keeps_its_meaning(
+		rounds in 1..=ROUNDS_OF_LOOP, numbers in prop::array::uniform2(0..ARGUMENTS), is_turned in any::<bool>(), test in condition(ARGUMENTS),
+		is_idle in any::<bool>()
+	) {
+		let (round, chosen) = (ARGUMENTS, ARGUMENTS + 1);
+		let paths = if is_turned { [1, 0] } else { [0, 1] }.map(|path| Term::Path(Some(path)));
+		let [first, second] = numbers.map(|number| Term::Select(Box::new(Term::Argument(number)), paths.to_vec()));
+		let next = Term::Binary(BinaryOperator::Add, Box::new(Term::Argument(round)), Box::new(Term::Constant(1)));
+		let goes_on = Term::Compare(CompareOperator::LessThan { is_signed: true }, Box::new(next.clone()), Box::new(Term::Constant(rounds)));
+		let mut path = Term::Select(Box::new(test), vec![first, second]);
+		if is_idle {
+			// Only the last round chooses.
+			path = Term::Select(Box::new(goes_on.clone()), vec![path, Term::Path(None)]);
+		}
+		let arguments = (0..ARGUMENTS).map(Term::Argument);
+		let repeat = Term::Loop {
+			initial: arguments.clone().chain([Term::Constant(0), Term::Path(None)]).collect(),
+			results: arguments.chain([next, path]).collect(),
+			condition: Box::new(goes_on),
+			port: chosen,
+		};
+		// Arms that differ show which one is taken.
+		let program = Term::Select(Box::new(repeat), vec![Term::Constant(2), Term::Constant(3)]);
+		let optimized = optimized(&program);
+		for arguments in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+			prop_assert_eq!(program.eval(&arguments), optimized.eval(&arguments));
+		}
+	}
+
+	#[test]
+	fn what_a_loop_starts_with_and_never_reads_is_nothing(value in work(ARGUMENTS), first in constant(), other in constant()) {
+		let starting_with = |initial| {
+			let goes_on = Term::Compare(CompareOperator::Equal, Box::new(Term::Argument(0)), Box::new(Term::Constant(0)));
+			let results = vec![Term::Constant(1), Term::Argument(1), value.clone()];
+			let initial = vec![Term::Argument(0), Term::Argument(1), initial];
+			optimized(&Term::Loop { initial, results, condition: Box::new(goes_on), port: 2 })
+		};
+		prop_assert_eq!(starting_with(first), starting_with(other));
 	}
 
 	#[test]

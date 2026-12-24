@@ -161,6 +161,9 @@ impl Optimizer {
 		pass!(optimizations.number_paths, "number-paths", |_, region| {
 			nested(path_numbering::number(region))
 		});
+		pass!(optimizations.number_paths, "forget-unread", |_, region| {
+			path_numbering::forget_unread(region.nodes_mut())
+		});
 		pass!(optimizations.simplify_known_bits, "known-bits", |_, region| {
 			nested(known_bits::simplify(region, optimizations.fold_constant_outputs))
 		});

@@ -1,4 +1,7 @@
 //! Invariant port motion.
+//!
+//! A value that no round of a loop changes, or that every branch of a match passes on, is taken from
+//! outside of it. Two ports that give one value become one.
 
 use alloc::sync::Arc;
 
@@ -12,37 +15,72 @@ use ir_graph::{
 	tracer,
 };
 
+use crate::simplify::Signature;
+
 /// Moves invariant ports out of control flow regions.
 pub struct InvariantPortMover {
 	replacements: HashMap<Link, Link>,
 	visited: Set,
 }
 
-fn fixup_repeat_inner_references(repeat: &mut Repeat) -> bool {
-	let position = repeat.results_index();
-	let (inner, tail) = repeat.nodes.split_at_mut(position);
-	let Node::RepeatResults(results) = &tail[0] else {
-		unreachable!()
-	};
+/// Whether two links of a region are one value: one output, or outputs of equal operations.
+fn is_same(nodes: &[Node], a: Link, b: Link) -> bool {
+	let [a, b] = [a, b].map(|link| tracer::identity_source(nodes, link));
+	let signature = |link: Link| Signature::of(&nodes[usize::try_from(link.0).unwrap()]);
 
+	a == b || a.1 == b.1 && signature(a).is_some() && signature(a) == signature(b)
+}
+
+/// The first output that gives the same value as output `port` in every branch.
+fn earlier_twin_output(matcher: &Match, port: u16) -> Option<u16> {
+	(0..port).find(|&other| {
+		matcher.branches.iter().all(|branch| {
+			let branch = branch.lock();
+			let sources = &branch.results().sources;
+
+			is_same(&branch.nodes, sources[usize::from(other)], sources[usize::from(port)])
+		})
+	})
+}
+
+/// The first carry that has the same value as carry `port` in every round: both start as one value, and
+/// each round hands on one value for both or changes neither.
+fn earlier_twin_carry(nodes: &[Node], repeat: &Repeat, port: u16) -> Option<u16> {
+	let results = &repeat.results().sources;
+	let initial = |port: u16| repeat.arguments[usize::from(port)];
+	let next = |port: u16| results[usize::from(port)];
+	let is_kept = |port: u16| tracer::identity_source(&repeat.nodes, next(port)) == Link(Repeat::ARGUMENTS_ID, port);
+
+	(0..port).find(|&other| {
+		is_same(nodes, initial(other), initial(port))
+			&& (is_same(&repeat.nodes, next(other), next(port)) || is_kept(other) && is_kept(port))
+	})
+}
+
+/// Uses the first of the carries that are one value in place of each other one. Gives those, with the
+/// one that each is, and whether the body used any.
+fn merge_twins(nodes: &[Node], repeat: &mut Repeat) -> (Vec<(u16, u16)>, bool) {
+	let mut twins = Vec::new();
 	let mut changed = false;
 
-	for node in inner.iter_mut() {
-		node.for_each_mut_outer(|link| {
-			if link.0 != 0 {
-				return;
-			}
+	for port in 1..repeat.argument_count() {
+		let Some(twin) = earlier_twin_carry(nodes, repeat, port) else {
+			continue;
+		};
 
-			let result = results.sources[usize::from(link.1)];
+		for node in &mut repeat.nodes {
+			node.for_each_mut_outer(|link| {
+				if *link == Link(Repeat::ARGUMENTS_ID, port) {
+					link.1 = twin;
+					changed = true;
+				}
+			});
+		}
 
-			if result.0 == 0 && result.1 != link.1 {
-				*link = result;
-				changed = true;
-			}
-		});
+		twins.push((port, twin));
 	}
 
-	changed
+	(twins, changed)
 }
 
 impl InvariantPortMover {
@@ -66,12 +104,15 @@ impl InvariantPortMover {
 			if let Some(origin) = tracer::trace_match(&guard, port) {
 				self.replacements
 					.insert(Link(identifier, port), self.resolve_replacement(origin));
+			} else if let Some(twin) = earlier_twin_output(&guard, port) {
+				self.replacements.insert(Link(identifier, port), Link(identifier, twin));
 			}
 		}
 	}
 
 	fn collect_repeat_replacements(
 		&mut self,
+		nodes: &[Node],
 		identifier: u32,
 		repeat_region: &Arc<Mutex<Repeat>>,
 	) -> bool {
@@ -97,9 +138,16 @@ impl InvariantPortMover {
 				changed = true;
 			}
 		}
-		drop(guard);
 
-		changed
+		let (twins, is_merged) = merge_twins(nodes, &mut guard);
+
+		for (port, twin) in twins {
+			let twin = self.resolve_replacement(Link(identifier, twin));
+
+			self.replacements.entry(Link(identifier, port)).or_insert(twin);
+		}
+
+		changed || is_merged
 	}
 
 	fn collect_replacements(&mut self, nodes: &[Node]) -> bool {
@@ -118,7 +166,7 @@ impl InvariantPortMover {
 					self.collect_match_replacements(identifier, match_region);
 				}
 				Shape::Repeat(repeat_region) => {
-					changed |= self.collect_repeat_replacements(identifier, repeat_region);
+					changed |= self.collect_repeat_replacements(nodes, identifier, repeat_region);
 				}
 			}
 		}
@@ -142,12 +190,6 @@ impl InvariantPortMover {
 
 		for node in nodes.iter_mut() {
 			node.for_each_mut_outer(|link| changed |= self.apply_replacement(link));
-		}
-
-		for node in nodes.iter() {
-			if let Node::Repeat(repeat_region) = node {
-				changed |= fixup_repeat_inner_references(&mut repeat_region.lock());
-			}
 		}
 
 		changed

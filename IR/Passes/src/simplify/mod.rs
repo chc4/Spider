@@ -1,6 +1,7 @@
 //! Graph-shrinking rewriters composed into the optimization fixpoint.
 
 pub use self::common_node_eliminator::CommonNodeEliminator;
+pub(crate) use self::common_node_eliminator::Signature;
 
 mod common_node_eliminator;
 
