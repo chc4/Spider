@@ -12,7 +12,7 @@
 //! This is done only when nothing but tests stays behind. An output that `WORK` gave comes from the later
 //! match instead. The place still gives one, which nothing reads, so it gives what another place does.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
 use parking_lot::Mutex;
