@@ -13,7 +13,7 @@ use control_flow_graph::{
 		IntegerWiden, LocalBranch, LocalSet, MemoryCopy, MemoryFill, MemoryGrow, MemoryInit,
 		MemoryLoad, MemorySize, MemoryStore, Name, NumberBinaryOperation, NumberCompareOperation,
 		NumberNarrow, NumberTransmuteToInteger, NumberTruncateToInteger, NumberUnaryOperation,
-		NumberWiden, RefFunction, RefIsNull, RefNull, TableCopy, TableFill, TableGet, TableGrow,
+		NumberWiden, PathConstant, RefFunction, RefIsNull, RefNull, TableCopy, TableFill, TableGet, TableGrow,
 		TableInit, TableSet, TableSize,
 	},
 };
@@ -186,6 +186,12 @@ impl LocalTracker {
 		let LocalBranch { source } = instruction;
 
 		self.read_local(source);
+	}
+
+	fn handle_path_constant(&mut self, instruction: PathConstant) {
+		let PathConstant { destination, .. } = instruction;
+
+		self.write_local(destination);
 	}
 
 	fn handle_i32_constant(&mut self, instruction: I32Constant) {
@@ -590,6 +596,7 @@ impl LocalTracker {
 		match instruction {
 			Instruction::LocalSet(instruction) => self.handle_local_set(instruction),
 			Instruction::LocalBranch(instruction) => self.handle_local_branch(instruction),
+			Instruction::PathConstant(instruction) => self.handle_path_constant(instruction),
 			Instruction::I32Constant(instruction) => self.handle_i32_constant(instruction),
 			Instruction::I64Constant(instruction) => self.handle_i64_constant(instruction),
 			Instruction::F32Constant(instruction) => self.handle_f32_constant(instruction),

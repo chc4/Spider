@@ -9,7 +9,7 @@ use control_flow_graph::instruction::{
 	IntegerUnaryOperation, IntegerWiden, LocalBranch, LocalSet, Location, MemoryCopy, MemoryFill,
 	MemoryGrow, MemoryInit, MemoryLoad, MemorySize, MemoryStore, Name, NumberBinaryOperation,
 	NumberCompareOperation, NumberNarrow, NumberTransmuteToInteger, NumberTruncateToInteger,
-	NumberUnaryOperation, NumberWiden, RefFunction, RefIsNull, RefNull, Reference, ReferenceType,
+	NumberUnaryOperation, NumberWiden, PathConstant, RefFunction, RefIsNull, RefNull, Reference, ReferenceType,
 	TableCopy, TableFill, TableGet, TableGrow, TableInit, TableSet, TableSize,
 };
 use ir_graph::{Link, Node, operation, region::Match};
@@ -137,7 +137,10 @@ impl SlotFile {
 		let parameters = (1..=to_port(argument_count)).map(|port| Link(arguments, port));
 
 		self.locals.clear();
-		self.locals.extend(iter::repeat_n(zero, LOCAL_BASE));
+		// A loop carries the selections in it, which it assigns before it reads them.
+		let path = Node::add_path_into(nodes, 0);
+		self.locals.extend(iter::repeat_n(path, Name::D as usize));
+		self.locals.push(zero);
 		self.locals.extend(parameters);
 		self.seed_declared_locals(nodes, local_kinds);
 
@@ -195,6 +198,12 @@ impl SlotFile {
 		let LocalBranch { source } = instruction;
 
 		self.condition = self.locals[usize::from(source)];
+	}
+
+	fn handle_path_constant(&mut self, nodes: &mut Vec<Node>, instruction: PathConstant) {
+		let PathConstant { destination, path } = instruction;
+
+		self.locals[usize::from(destination)] = Node::add_path_into(nodes, path);
 	}
 
 	fn handle_i32_constant(&mut self, nodes: &mut Vec<Node>, instruction: I32Constant) {
@@ -1194,6 +1203,7 @@ impl SlotFile {
 		match instruction {
 			Instruction::LocalSet(instruction) => self.handle_local_set(instruction),
 			Instruction::LocalBranch(instruction) => self.handle_local_branch(instruction),
+			Instruction::PathConstant(instruction) => self.handle_path_constant(nodes, instruction),
 			Instruction::I32Constant(instruction) => self.handle_i32_constant(nodes, instruction),
 			Instruction::I64Constant(instruction) => self.handle_i64_constant(nodes, instruction),
 			Instruction::F32Constant(instruction) => self.handle_f32_constant(nodes, instruction),

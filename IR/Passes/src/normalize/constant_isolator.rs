@@ -60,6 +60,7 @@ const fn clone_constant(node: &Node) -> Option<Node> {
 		| Node::MemoryDrop(_) => None,
 
 		Node::Null => Some(Node::Null),
+		Node::Path(path) => Some(Node::Path(*path)),
 		Node::I32(value) => Some(Node::I32(*value)),
 		Node::I64(value) => Some(Node::I64(*value)),
 		Node::F32(value) => Some(Node::F32(*value)),

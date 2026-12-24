@@ -7,6 +7,7 @@ use clap::Parser as _;
 use parking_lot::Mutex;
 
 use ir_graph::region::Function;
+use ir_passes::normalize::paths;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 
 use self::arguments::{Arguments, Command, CompileArguments, RuntimeTarget, Source, Target};
@@ -31,6 +32,8 @@ fn build_root(
 		Source::TuringMachine => sources::from_turing_machine(data),
 		Source::WebAssembly => sources::from_web_assembly(data),
 	};
+
+	paths::into_integers(&root);
 
 	let mut optimizer = Optimizer::new();
 

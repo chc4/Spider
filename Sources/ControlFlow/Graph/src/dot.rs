@@ -13,7 +13,7 @@ enum Vertex {
 impl Vertex {
 	const fn from_instructions(instructions: &[Instruction]) -> Self {
 		match instructions {
-			[Instruction::I32Constant(_)] => Self::Assignment,
+			[Instruction::PathConstant(_)] => Self::Assignment,
 			[Instruction::LocalBranch(_)] => Self::Selection,
 			[] => Self::Empty,
 			_ => Self::Instructions,
@@ -55,6 +55,7 @@ fn fmt_instruction(instruction: Instruction, formatter: &mut Formatter<'_>) -> R
 	match instruction {
 		Instruction::LocalSet(instruction) => Debug::fmt(&instruction, formatter),
 		Instruction::LocalBranch(instruction) => Debug::fmt(&instruction, formatter),
+		Instruction::PathConstant(instruction) => Debug::fmt(&instruction, formatter),
 		Instruction::I32Constant(instruction) => Debug::fmt(&instruction, formatter),
 		Instruction::I64Constant(instruction) => Debug::fmt(&instruction, formatter),
 		Instruction::F32Constant(instruction) => Debug::fmt(&instruction, formatter),

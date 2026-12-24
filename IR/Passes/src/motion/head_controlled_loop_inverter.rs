@@ -544,6 +544,7 @@ fn has_repetition_body(repeat: &Repeat, correlation: RepeatMatchCorrelation) -> 
 				| Node::BranchResults(_)
 				| Node::Identity(_)
 				| Node::Fence(_)
+				| Node::Path(_)
 				| Node::I32(_) | Node::I64(_)
 				| Node::F32(_) | Node::F64(_)
 				| Node::Null

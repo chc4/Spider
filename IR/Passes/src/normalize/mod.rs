@@ -10,3 +10,4 @@ mod dead_port_eliminator;
 mod topological_compactor;
 
 pub mod identity;
+pub mod paths;

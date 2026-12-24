@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 
 use ir_graph::{Region, region::Function};
 use ir_passes::catalog::Optimizations;
+use ir_passes::normalize::paths;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 use web_assembly_lifter::WebAssemblyLifter;
 
@@ -27,6 +28,7 @@ impl Compiler {
 		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> bool,
 	) -> Arc<Mutex<Function>> {
 		let function = self.lifter.run(data);
+		paths::into_integers(&function);
 		let configuration = OptimizationConfiguration::with_maximum_rounds(optimizations);
 
 		self.optimizer

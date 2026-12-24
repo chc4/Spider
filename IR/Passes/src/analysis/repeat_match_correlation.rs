@@ -62,8 +62,10 @@ fn branch_alternative(branch: &Arc<Mutex<Branch>>, output_port: u16) -> Option<i
 	let branch = branch.lock();
 	let source = branch.results().sources[usize::from(output_port)];
 	let source = tracer::identity_source(&branch.nodes, source);
-	let Node::I32(alternative) = branch.nodes[usize::try_from(source.0).unwrap()] else {
-		return None;
+	let alternative = match branch.nodes[usize::try_from(source.0).unwrap()] {
+		Node::Path(path) => path.into(),
+		Node::I32(value) => value,
+		_ => return None,
 	};
 
 	drop(branch);

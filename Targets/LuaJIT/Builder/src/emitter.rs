@@ -638,6 +638,7 @@ impl<'allocator, 'policy> Emitter<'allocator, 'policy> {
 			Node::Foreign(foreign) => self.value_foreign(foreign.as_ref()),
 
 			Node::Trap => Expression::Trap,
+			Node::Path(_) => unreachable!("the target branches on integers"),
 			Node::Null => Expression::Null,
 			Node::I32(value) => Expression::I32(*value),
 			Node::I64(value) => Expression::I64(*value),
@@ -902,6 +903,7 @@ impl<'allocator, 'policy> Emitter<'allocator, 'policy> {
 			Node::Import(_)
 			| Node::Trap
 			| Node::Null
+			| Node::Path(_)
 			| Node::I32(_)
 			| Node::I64(_)
 			| Node::F32(_)

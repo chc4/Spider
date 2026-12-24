@@ -53,6 +53,7 @@ macro_rules! foreign_binary_signatures {
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub(crate) enum Signature {
 	Null,
+	Path(u16),
 	I32(i32),
 	I64(i64),
 	F32(u32),
@@ -247,6 +248,7 @@ impl Signature {
 
 			Node::Foreign(foreign) => Self::foreign(foreign.as_ref()),
 			Node::Null => Some(Self::Null),
+			Node::Path(path) => Some(Self::Path(*path)),
 			Node::I32(value) => Some(Self::I32(*value)),
 			Node::I64(value) => Some(Self::I64(*value)),
 			Node::F32(value) => Some(Self::F32(value.to_bits())),

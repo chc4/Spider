@@ -79,6 +79,9 @@ pub enum Node {
 	Trap,
 	/// A null reference constant.
 	Null,
+	/// The branch that a match takes, or whether a repeat goes on, chosen before it. It goes to the
+	/// condition of a match or a repeat, through the ports between them, and to nothing else.
+	Path(u16),
 	/// A 32-bit integer constant.
 	I32(i32),
 	/// A 64-bit integer constant.
@@ -183,6 +186,7 @@ macro_rules! for_each_visit {
 			| Self::RepeatArguments(_)
 			| Self::Trap
 			| Self::Null
+			| Self::Path(_)
 			| Self::I32(_)
 			| Self::I64(_)
 			| Self::F32(_)
@@ -267,6 +271,17 @@ impl Node {
 		Link(id, 0)
 	}
 
+	/// Adds a path constant node to the graph.
+	#[must_use = "inserted nodes without live consumers are dead"]
+	pub fn add_path_into(nodes: &mut Vec<Self>, path: u16) -> Link {
+		let Ok(id) = nodes.len().try_into() else {
+			unreachable!()
+		};
+		nodes.push(Self::Path(path));
+
+		Link(id, 0)
+	}
+
 	/// Adds a 32-bit integer constant node to the graph.
 	#[must_use = "inserted nodes without live consumers are dead"]
 	pub fn add_i32_into(nodes: &mut Vec<Self>, value: i32) -> Link {
@@ -328,6 +343,7 @@ impl Node {
 			| Self::Import(_)
 			| Self::Trap
 			| Self::Null
+			| Self::Path(_)
 			| Self::I32(_)
 			| Self::I64(_)
 			| Self::F32(_)
@@ -418,6 +434,7 @@ impl Node {
 
 			Self::Trap => Self::Trap,
 			Self::Null => Self::Null,
+			Self::Path(path) => Self::Path(*path),
 			Self::I32(value) => Self::I32(*value),
 			Self::I64(value) => Self::I64(*value),
 			Self::F32(value) => Self::F32(*value),
@@ -488,6 +505,7 @@ impl Node {
 			| Self::Foreign(_)
 			| Self::Trap
 			| Self::Null
+			| Self::Path(_)
 			| Self::I32(_)
 			| Self::I64(_)
 			| Self::F32(_)

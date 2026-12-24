@@ -19,6 +19,7 @@ pub fn reuse_hint(node: &Node, port: u16) -> Option<Link> {
 		| Node::Import(_)
 		| Node::Trap
 		| Node::Null
+		| Node::Path(_)
 		| Node::I32(_)
 		| Node::I64(_)
 		| Node::F32(_)

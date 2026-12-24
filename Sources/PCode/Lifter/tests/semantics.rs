@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 
 use ir_graph::{Node, operation::Apply, region::Function as Region};
 use ir_passes::catalog::Optimizations;
+use ir_passes::normalize::paths;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 use p_code_lifter::{
 	Block, Callee, Captured, Exit, Function, Import, Module, Op, Operation, Space, Varnode,
@@ -58,6 +59,7 @@ fn module(functions: Vec<Function>) -> Module {
 /// The constant each function of the module returns in r0 once optimized.
 fn returned(module: &Module) -> Vec<Option<u32>> {
 	let lifted = module.lift().unwrap();
+	paths::into_integers(&lifted.root);
 	let configuration = OptimizationConfiguration::with_maximum_rounds(Optimizations::all());
 
 	Optimizer::new().run(&lifted.root, &configuration, &mut |_, _| false);
@@ -444,6 +446,7 @@ fn a_user_defined_op_calls_its_import_with_its_inputs() {
 		..module(vec![user])
 	};
 	let lifted = module.lift().unwrap();
+	paths::into_integers(&lifted.root);
 	let configuration = OptimizationConfiguration::with_maximum_rounds(Optimizations::all());
 
 	Optimizer::new().run(&lifted.root, &configuration, &mut |_, _| false);

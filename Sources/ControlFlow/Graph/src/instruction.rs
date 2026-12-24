@@ -38,6 +38,15 @@ pub struct LocalBranch {
 	pub source: u16,
 }
 
+/// An assignment of the path that a later selection takes.
+#[derive(Clone, Copy, Debug)]
+pub struct PathConstant {
+	/// The destination register.
+	pub destination: u16,
+	/// The number of the path among those of the selection.
+	pub path: u16,
+}
+
 /// A 32-bit integer constant assignment.
 #[derive(Clone, Copy, Debug)]
 pub struct I32Constant {
@@ -515,6 +524,8 @@ pub enum Instruction {
 	/// A conditional branch.
 	LocalBranch(LocalBranch),
 
+	/// The path that a later selection takes.
+	PathConstant(PathConstant),
 	/// A 32-bit integer constant.
 	I32Constant(I32Constant),
 	/// A 64-bit integer constant.
@@ -723,6 +734,7 @@ impl Instruction {
 		match self {
 			Self::LocalSet(_)
 			| Self::LocalBranch(_)
+			| Self::PathConstant(_)
 			| Self::I32Constant(_)
 			| Self::I64Constant(_)
 			| Self::F32Constant(_)

@@ -27,9 +27,9 @@ pub fn run(nodes: &mut Vec<Node>, optimizations: &Optimizations) -> bool {
 fn constant_at(nodes: &[Node], link: Link) -> Option<i32> {
 	let source = identity_source(nodes, link);
 
-	if let &Node::I32(value) = &nodes[usize::try_from(source.0).unwrap()] {
-		Some(value)
-	} else {
-		None
+	match nodes[usize::try_from(source.0).unwrap()] {
+		Node::Path(path) => Some(path.into()),
+		Node::I32(value) => Some(value),
+		_ => None,
 	}
 }

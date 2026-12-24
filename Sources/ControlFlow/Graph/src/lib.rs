@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use self::instruction::{I32Constant, Instruction, LocalBranch, Name};
+use self::instruction::{Instruction, LocalBranch, Name, PathConstant};
 
 pub use self::{basic_block::BasicBlock, dot::Dot};
 
@@ -206,7 +206,7 @@ impl ControlFlowGraph {
 	/// Returns `true` if the given block has an assignment to the named variable.
 	#[must_use]
 	pub fn has_assignment(&self, id: u16, name: Name) -> bool {
-		matches!(self.instructions(id), &[Instruction::I32Constant(I32Constant { destination, .. })] if destination == name as u16)
+		matches!(self.instructions(id), &[Instruction::PathConstant(PathConstant { destination, .. })] if destination == name as u16)
 	}
 
 	/// Adds a no-operation basic block and returns its block identifier.
@@ -234,13 +234,13 @@ impl ControlFlowGraph {
 	}
 
 	/// Adds an assignment instruction and returns its block identifier.
-	pub fn add_assignment(&mut self, name: Name, value: u16) -> u16 {
-		let i32_constant = Instruction::I32Constant(I32Constant {
+	pub fn add_assignment(&mut self, name: Name, path: u16) -> u16 {
+		let path_constant = Instruction::PathConstant(PathConstant {
 			destination: name as u16,
-			data: value.into(),
+			path,
 		});
 
-		self.add_instruction(i32_constant)
+		self.add_instruction(path_constant)
 	}
 }
 

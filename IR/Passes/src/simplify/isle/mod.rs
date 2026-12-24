@@ -115,6 +115,7 @@ fn simplify(nodes: &mut Vec<Node>, optimizations: &Optimizations, identifier: u3
 		Node::Foreign(_) => simplify_foreign(nodes, optimizations, identifier),
 		Node::Trap
 		| Node::Null
+		| Node::Path(_)
 		| Node::I32(_)
 		| Node::I64(_)
 		| Node::F32(_)

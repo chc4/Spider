@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 
 use ir_graph::region::Function;
 use ir_passes::catalog::Optimizations;
+use ir_passes::normalize::paths;
 use ir_pipeline::{OptimizationConfiguration, Optimizer};
 use turing_machine_lifter::TuringMachineLifter;
 
@@ -15,6 +16,8 @@ pub fn lift(source: String, optimizations: Optimizations) -> Arc<Mutex<Function>
 	};
 
 	drop(source);
+
+	paths::into_integers(&root);
 
 	{
 		let mut optimizer = Optimizer::new();

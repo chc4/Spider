@@ -20,7 +20,8 @@ pub fn get_static(node: &Node) -> Option<&'static str> {
 		Node::RepeatArguments(_) => "Repeat Arguments",
 		Node::RepeatResults(_) => "Repeat Results",
 
-		Node::I32(_)
+		Node::Path(_)
+		| Node::I32(_)
 		| Node::I64(_)
 		| Node::F32(_)
 		| Node::F64(_)
@@ -285,6 +286,7 @@ pub fn write(node: &Node, out: &mut dyn Write) -> Result<()> {
 		| Node::MemoryCopy(_)
 		| Node::MemoryDrop(_) => Err(Error::other("node does not have a dynamic name")),
 
+		Node::Path(path) => write!(out, "path {path}"),
 		Node::I32(i32) => write!(out, "{i32}_i32"),
 		Node::I64(i64) => write!(out, "{i64}_i64"),
 		Node::F32(f32) => write!(out, "{f32:e}_f32"),

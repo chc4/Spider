@@ -173,6 +173,7 @@ impl JsonPrinter {
 				| Node::Foreign(_)
 				| Node::Trap
 				| Node::Null
+				| Node::Path(_)
 				| Node::I32(_)
 				| Node::I64(_)
 				| Node::F32(_)
