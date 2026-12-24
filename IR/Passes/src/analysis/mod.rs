@@ -2,7 +2,7 @@
 
 pub use self::{
 	repeat_match_correlation::{
-		RepeatMatchCorrelation, analyze_repeat_match, correlated_repeat_condition,
+		RepeatMatchCorrelation, analyze_repeat_matches, correlated_repeat_condition,
 	},
 	successor_finder::{Successor, SuccessorFinder},
 };

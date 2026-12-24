@@ -15,7 +15,7 @@ use ir_graph::{
 	region::{Branch, Match, Repeat},
 };
 
-use crate::analysis::{RepeatMatchCorrelation, analyze_repeat_match};
+use crate::analysis::{RepeatMatchCorrelation, analyze_repeat_matches};
 
 /// Own reusable working storage for head-controlled loop inversion.
 #[derive(Default)]
@@ -534,6 +534,30 @@ fn replace_repeat(
 	target_nodes[position] = Node::Identity(replacement);
 }
 
+/// Whether the branch that repeats the loop does something. Where it does not, what the loop does is
+/// the same on both sides of its test, and inversion would only copy an iteration out in front.
+fn has_repetition_body(repeat: &Repeat, correlation: RepeatMatchCorrelation) -> bool {
+	let is_wiring = |node: &Node| {
+		matches!(
+			node,
+			Node::BranchArguments(_)
+				| Node::BranchResults(_)
+				| Node::Identity(_)
+				| Node::Fence(_)
+				| Node::I32(_) | Node::I64(_)
+				| Node::F32(_) | Node::F64(_)
+				| Node::Null
+		)
+	};
+	let position = usize::try_from(correlation.match_identifier()).unwrap();
+	let Node::Match(matcher) = &repeat.nodes[position] else {
+		unreachable!()
+	};
+	let (_, repetition_branch) = candidate_branches(&matcher.lock(), correlation);
+
+	!repetition_branch.lock().nodes.iter().all(is_wiring)
+}
+
 fn try_invert(
 	nodes: &mut Vec<Node>,
 	position: usize,
@@ -544,7 +568,9 @@ fn try_invert(
 			return false;
 		};
 		let repeat = repeat.lock();
-		let Some(correlation) = analyze_repeat_match(&repeat) else {
+		let Some(correlation) = analyze_repeat_matches(&repeat)
+			.find(|&correlation| has_repetition_body(&repeat, correlation))
+		else {
 			return false;
 		};
 
@@ -552,4 +578,65 @@ fn try_invert(
 	};
 
 	inverter.invert(nodes, position, correlation)
+}
+
+#[cfg(test)]
+mod tests {
+	use ir_graph::operation::integer::{BinaryOperation, BinaryOperator};
+
+	use super::*;
+
+	fn add_one(nodes: &mut Vec<Node>, value: Link) -> Link {
+		let one = Node::add_i32_into(nodes, 1);
+		BinaryOperation::add_into(nodes, value, one, Type::I32, BinaryOperator::Add)
+	}
+
+	/// A loop on two counters: `first` is counted by the branch that repeats it if that branch
+	/// `works`, and `second` by the loop itself, before its test or after it.
+	fn is_inverted(works: bool, repeats_when_true: bool, counts_first: bool) -> bool {
+		let mut nodes = Vec::new();
+		let zero = Node::add_i32_into(&mut nodes, 0);
+		let _ = Repeat::add_into(&mut nodes, alloc::vec![zero, zero], |body, arguments| {
+			let (first, second) = (Link(arguments, 0), Link(arguments, 1));
+			let before = counts_first.then(|| add_one(body, second));
+			let limit = Node::add_i32_into(body, 9);
+			let test = CompareOperation::add_into(body, first, limit, Type::I32, CompareOperator::Equal);
+			let branch = |repeats: bool| {
+				move |inner: &mut Vec<Node>, arguments: u32| {
+					let mut value = Link(arguments, 0);
+					if repeats && works {
+						value = add_one(inner, value);
+					}
+					let again = Node::add_i32_into(inner, i32::from(repeats));
+					alloc::vec![value, again]
+				}
+			};
+			let matcher = Match::add_if_into(
+				body,
+				alloc::vec![first],
+				test,
+				branch(!repeats_when_true),
+				branch(repeats_when_true),
+			);
+			let second = before.unwrap_or_else(|| add_one(body, second));
+			(alloc::vec![Link(matcher, 0), second], Link(matcher, 1))
+		});
+
+		HeadControlledLoopInverter::new().run(&mut nodes)
+	}
+
+	#[test]
+	fn inverts_the_loops_whose_repeating_branch_works() {
+		for repeats_when_true in [false, true] {
+			for counts_first in [false, true] {
+				for works in [false, true] {
+					assert_eq!(
+						is_inverted(works, repeats_when_true, counts_first),
+						works,
+						"{repeats_when_true} {counts_first}"
+					);
+				}
+			}
+		}
+	}
 }

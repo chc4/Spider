@@ -168,24 +168,21 @@ pub fn correlated_repeat_condition(repeat: &Repeat) -> Link {
 	condition
 }
 
-/// Find the binary Match that controls a Repeat.
-#[must_use]
-pub fn analyze_repeat_match(repeat: &Repeat) -> Option<RepeatMatchCorrelation> {
+/// Find the binary Matches that control a Repeat, the last one first.
+pub fn analyze_repeat_matches(
+	repeat: &Repeat,
+) -> impl Iterator<Item = RepeatMatchCorrelation> + '_ {
 	let repeat_condition = correlated_repeat_condition(repeat);
 
 	repeat.nodes[..repeat.results_index()]
 		.iter()
 		.enumerate()
 		.rev()
-		.find_map(|(index, node)| {
-			if !matches!(node, Node::Match(_)) {
-				return None;
-			}
-
+		.filter(|(_, node)| matches!(node, Node::Match(_)))
+		.filter_map(move |(index, _)| {
 			let match_identifier = u32::try_from(index).ok()?;
-			let correlation = analyze_at(repeat, repeat_condition, match_identifier)?;
 
-			Some(match correlation {
+			Some(match analyze_at(repeat, repeat_condition, match_identifier)? {
 				PredicateRelation::Direct(_) => {
 					RepeatMatchCorrelation::TrueBranchRepeats { match_identifier }
 				}
