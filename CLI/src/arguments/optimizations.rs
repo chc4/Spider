@@ -25,6 +25,7 @@ const DOMAIN_HEADING: &str = "Optimization domains";
 const INTENT_HEADING: &str = "Optimization intents";
 const OPTIMIZATION_LEVEL_ARGUMENT: &str = "optimization-level";
 const OPTIMIZATION_ROUND_LIMIT_ARGUMENT: &str = "optimization-round-limit";
+const OPTIMIZATION_REWRITE_LIMIT_ARGUMENT: &str = "optimization-rewrite-limit";
 
 fn selector_argument(flag: &'static str, help: &'static str) -> Arg {
 	Arg::new(flag)
@@ -100,6 +101,14 @@ fn add_optimization_arguments(mut command: ClapCommand) -> ClapCommand {
 				.help(
 					"Limit each graph-changing fixpoint phase to this many rounds; omitted means 4,294,967,295 rounds.",
 				),
+		)
+		.arg(
+			Arg::new(OPTIMIZATION_REWRITE_LIMIT_ARGUMENT)
+				.long(OPTIMIZATION_REWRITE_LIMIT_ARGUMENT)
+				.value_name("REWRITES")
+				.value_parser(clap::value_parser!(usize))
+				.help_heading(OPTIMIZATION_HEADING)
+				.help("Stop optimizing after this many passes changed a region; omitted means no limit."),
 		);
 
 	for &domain in OptimizationDomain::ALL {
@@ -162,9 +171,15 @@ fn optimization_configuration(matches: &ArgMatches) -> OptimizationConfiguration
 		.copied()
 		.unwrap_or(u32::MAX);
 
+	let rewrite_limit = matches
+		.get_one::<usize>(OPTIMIZATION_REWRITE_LIMIT_ARGUMENT)
+		.copied()
+		.unwrap_or(usize::MAX);
+
 	OptimizationConfiguration {
 		optimizations,
 		round_limit,
+		rewrite_limit,
 	}
 }
 

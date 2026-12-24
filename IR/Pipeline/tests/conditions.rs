@@ -158,10 +158,16 @@ const ROUNDS_OF_LOOP: i32 = 3;
 const ROUNDS: u32 = 12;
 
 fn after_passes(program: &Term) -> Arc<Mutex<Function>> {
+	after_rewrites(program, usize::MAX).0
+}
+
+/// A program after no more than `rewrite_limit` rewrites, and how many there were.
+fn after_rewrites(program: &Term, rewrite_limit: usize) -> (Arc<Mutex<Function>>, usize) {
 	let function = Function::create(ARGUMENTS, |nodes, arguments| vec![program.add(nodes, arguments, ARGUMENTS)]);
-	let configuration = OptimizationConfiguration { optimizations: Optimizations::all(), round_limit: ROUNDS };
-	Optimizer::new().run(&function, &configuration, &mut |_, _| false);
-	function
+	let configuration = OptimizationConfiguration { optimizations: Optimizations::all(), round_limit: ROUNDS, rewrite_limit };
+	let mut optimizer = Optimizer::new();
+	optimizer.run(&function, &configuration, &mut |_, _| false);
+	(function, optimizer.rewrites().len())
 }
 
 fn term(function: &Mutex<Function>) -> Term {
@@ -288,6 +294,18 @@ proptest! {
 		let before = term(&function);
 		let changed = conditions::simplify(&mut Region::Function(Mutex::lock_arc(&function))).changed;
 		prop_assert!(!changed, "{:?} becomes {:?}", before, term(&function));
+	}
+
+	#[test]
+	fn a_program_returns_what_it_did_after_any_rewrite(program in program(), limit in any::<prop::sample::Index>()) {
+		let all = after_rewrites(&program, usize::MAX).1;
+		let limit = limit.index(all + 1);
+		let (function, count) = after_rewrites(&program, limit);
+		prop_assert_eq!(count, limit);
+		let result = term(&function);
+		for arguments in inputs() {
+			prop_assert_eq!(program.eval(&arguments), result.eval(&arguments), "{:?} of {:?}", arguments, result);
+		}
 	}
 
 	#[test]

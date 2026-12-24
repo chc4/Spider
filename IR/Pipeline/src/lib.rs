@@ -21,17 +21,30 @@ pub struct OptimizationConfiguration {
 	pub optimizations: Optimizations,
 	/// Limit each graph-changing fixpoint phase to this many rounds.
 	pub round_limit: u32,
+	/// Stop rewriting after this many rewrites, so that bisection finds the one that
+	/// makes a difference. A graph is well formed and does the same after any number of them.
+	pub rewrite_limit: usize,
 }
 
 impl OptimizationConfiguration {
-	/// Create a configuration with the maximum rewrite-round limit.
+	/// Create a configuration without limits.
 	#[must_use]
 	pub const fn with_maximum_rounds(optimizations: Optimizations) -> Self {
 		Self {
 			optimizations,
 			round_limit: u32::MAX,
+			rewrite_limit: usize::MAX,
 		}
 	}
+}
+
+/// A pass that changed a region, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rewrite {
+	/// Name the pass.
+	pub pass: &'static str,
+	/// Name the kind of the region that the pass ran on.
+	pub region: &'static str,
 }
 
 /// Compose the region-local passes into a fixpoint optimization loop.
@@ -42,6 +55,7 @@ pub struct Optimizer {
 	common_node_eliminator: CommonNodeEliminator,
 	constant_isolator: ConstantIsolator,
 	dead_port_eliminator: DeadPortEliminator,
+	rewrites: Vec<Rewrite>,
 }
 
 impl Optimizer {
@@ -55,7 +69,35 @@ impl Optimizer {
 			common_node_eliminator: CommonNodeEliminator::new(),
 			constant_isolator: ConstantIsolator::new(),
 			dead_port_eliminator: DeadPortEliminator::new(),
+			rewrites: Vec::new(),
 		}
+	}
+
+	/// The rewrites of the last run, in order.
+	#[must_use]
+	pub fn rewrites(&self) -> &[Rewrite] {
+		&self.rewrites
+	}
+
+	/// Runs a pass on a region unless the run is at its limit: whether the pass changed anything.
+	fn rewrite(
+		&mut self,
+		region: &mut Region,
+		configuration: &OptimizationConfiguration,
+		pass: &'static str,
+		run: impl FnOnce(&mut Self, &mut Region) -> bool,
+	) -> bool {
+		if self.rewrites.len() >= configuration.rewrite_limit || !run(self, region) {
+			return false;
+		}
+		let region = match region {
+			Region::Function(_) => "function",
+			Region::Branch(_) => "branch",
+			Region::Repeat(_) => "loop",
+		};
+		self.rewrites.push(Rewrite { pass, region });
+
+		true
 	}
 
 	/// One round of the generic passes: whether it changed anything, and what each pass that rewrites
@@ -63,43 +105,67 @@ impl Optimizer {
 	fn run_generic_round(
 		&mut self,
 		region: &mut Region,
-		optimizations: &Optimizations,
+		configuration: &OptimizationConfiguration,
 		optimization_stages: OptimizationStages,
 	) -> (bool, Vec<known_bits::Simplified>) {
+		let optimizations = &configuration.optimizations;
 		let mut changed = false;
-
-		changed |= optimization_stages.control_folder
-			&& control_folder::run(region.nodes_mut(), optimizations);
-		changed |=
-			optimizations.move_invariant_ports && self.invariant_port_mover.run(region.nodes_mut());
-
-		changed |= self.dead_port_eliminator.run(region.nodes_mut());
-
-		changed |= optimization_stages.match_output_reductions
-			&& isle::reduce_match_outputs(region.nodes_mut(), optimizations);
-		changed |= optimizations.eliminate_common_nodes
-			&& self.common_node_eliminator.run(region.nodes_mut());
-		changed |= optimizations.forward_loads_along_chain
-			&& memory_chain::forward_loads(region.nodes_mut());
-		changed |= optimizations.hoist_loads_from_branches
-			&& memory_chain::hoist_loads_from_branches(region.nodes_mut());
 		let mut simplified = Vec::new();
-		if optimizations.forward_loads_out_of_matches {
-			simplified.push(memory_chain::forward_loads_out_of_matches(region.nodes_mut()));
+		let mut nested = |result: known_bits::Simplified| {
+			let changed = result.changed;
+			simplified.push(result);
+			changed
+		};
+		macro_rules! pass {
+			($enabled:expr, $name:literal, $run:expr) => {
+				if $enabled {
+					changed |= self.rewrite(region, configuration, $name, $run);
+				}
+			};
 		}
-		if optimizations.canonicalize_conditions {
-			simplified.push(conditions::simplify(region));
-		}
-		if optimizations.simplify_known_bits {
-			simplified.push(known_bits::simplify(region, optimizations.fold_constant_outputs));
-		}
-		changed |= simplified.iter().any(|simplified| simplified.changed);
-		changed |= optimizations.eliminate_dead_stores
-			&& memory_chain::eliminate_dead_stores(region.nodes_mut());
-		changed |= optimizations.eliminate_dead_stores && memory_chain::untie_dead_reads(region.nodes_mut());
-		changed |= optimizations.eliminate_dead_stores && memory_chain::eliminate_redundant_stores(region.nodes_mut());
-		changed |=
-			optimization_stages.isle_rewrites && isle::run(region.nodes_mut(), optimizations);
+
+		pass!(optimization_stages.control_folder, "control-folder", |_, region| {
+			control_folder::run(region.nodes_mut(), optimizations)
+		});
+		pass!(optimizations.move_invariant_ports, "invariant-port-mover", |this, region| {
+			this.invariant_port_mover.run(region.nodes_mut())
+		});
+		pass!(true, "dead-port-eliminator", |this, region| {
+			this.dead_port_eliminator.run(region.nodes_mut())
+		});
+		pass!(optimization_stages.match_output_reductions, "match-output-reducer", |_, region| {
+			isle::reduce_match_outputs(region.nodes_mut(), optimizations)
+		});
+		pass!(optimizations.eliminate_common_nodes, "common-node-eliminator", |this, region| {
+			this.common_node_eliminator.run(region.nodes_mut())
+		});
+		pass!(optimizations.forward_loads_along_chain, "forward-loads", |_, region| {
+			memory_chain::forward_loads(region.nodes_mut())
+		});
+		pass!(optimizations.hoist_loads_from_branches, "hoist-loads-from-branches", |_, region| {
+			memory_chain::hoist_loads_from_branches(region.nodes_mut())
+		});
+		pass!(optimizations.forward_loads_out_of_matches, "forward-loads-out-of-matches", |_, region| {
+			nested(memory_chain::forward_loads_out_of_matches(region.nodes_mut()))
+		});
+		pass!(optimizations.canonicalize_conditions, "conditions", |_, region| {
+			nested(conditions::simplify(region))
+		});
+		pass!(optimizations.simplify_known_bits, "known-bits", |_, region| {
+			nested(known_bits::simplify(region, optimizations.fold_constant_outputs))
+		});
+		pass!(optimizations.eliminate_dead_stores, "dead-stores", |_, region| {
+			memory_chain::eliminate_dead_stores(region.nodes_mut())
+		});
+		pass!(optimizations.eliminate_dead_stores, "dead-reads", |_, region| {
+			memory_chain::untie_dead_reads(region.nodes_mut())
+		});
+		pass!(optimizations.eliminate_dead_stores, "redundant-stores", |_, region| {
+			memory_chain::eliminate_redundant_stores(region.nodes_mut())
+		});
+		pass!(optimization_stages.isle_rewrites, "isle", |_, region| {
+			isle::run(region.nodes_mut(), optimizations)
+		});
 
 		(changed, simplified)
 	}
@@ -133,10 +199,8 @@ impl Optimizer {
 		optimization_stages: OptimizationStages,
 		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> bool,
 	) {
-		let optimizations = &configuration.optimizations;
-
 		for _ in 0..configuration.round_limit {
-			let (changed, simplified) = self.run_generic_round(region, optimizations, optimization_stages);
+			let (changed, simplified) = self.run_generic_round(region, configuration, optimization_stages);
 			for simplified in &simplified {
 				self.reoptimize_nested(simplified, configuration, optimization_stages, lower_target_nodes);
 			}
@@ -145,7 +209,10 @@ impl Optimizer {
 				continue;
 			}
 
-			if optimization_stages.target_lowering && lower_target_nodes(region, optimizations) {
+			if optimization_stages.target_lowering
+				&& self.rewrite(region, configuration, "target-lowering", |_, region| {
+					lower_target_nodes(region, &configuration.optimizations)
+				}) {
 				identity::remove(region.nodes_mut());
 				continue;
 			}
@@ -195,25 +262,36 @@ impl Optimizer {
 		}
 	}
 
-	fn prepare_head_controlled_loop_inversion(&mut self, region: &mut Region) -> bool {
-		if let Region::Repeat(repeat) = region {
-			let _ = canonicalize_repeat_condition(repeat);
-		}
+	fn prepare_head_controlled_loop_inversion(
+		&mut self,
+		region: &mut Region,
+		configuration: &OptimizationConfiguration,
+	) -> bool {
+		let _ = self.rewrite(region, configuration, "repeat-condition", |_, region| match region {
+			Region::Repeat(repeat) => canonicalize_repeat_condition(repeat),
+			_ => false,
+		});
 
-		let inverted = self.head_controlled_loop_inverter.run(region.nodes_mut());
-		if inverted {
-			self.topological_compactor.run(region);
-		}
+		self.rewrite(region, configuration, "loop-inverter", |this, region| {
+			let inverted = this.head_controlled_loop_inverter.run(region.nodes_mut());
+			if inverted {
+				this.topological_compactor.run(region);
+			}
 
-		inverted
+			inverted
+		})
 	}
 
-	fn invert_head_controlled_loops(&mut self, function: &Arc<Mutex<Function>>, round_limit: u32) {
-		for _ in 0..round_limit {
+	fn invert_head_controlled_loops(
+		&mut self,
+		function: &Arc<Mutex<Function>>,
+		configuration: &OptimizationConfiguration,
+	) {
+		for _ in 0..configuration.round_limit {
 			let mut changed = false;
 
 			region_driver::run_function(function, &mut |mut region| {
-				changed |= self.prepare_head_controlled_loop_inversion(&mut region);
+				changed |= self.prepare_head_controlled_loop_inversion(&mut region, configuration);
 			});
 
 			if !changed {
@@ -230,11 +308,12 @@ impl Optimizer {
 		configuration: &OptimizationConfiguration,
 		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> bool,
 	) {
+		self.rewrites.clear();
 		let optimization_stages = configuration.optimizations.stages();
 		let has_optional_work =
 			optimization_stages.any_optimization && configuration.round_limit != 0;
 		if configuration.optimizations.invert_head_controlled_loops {
-			self.invert_head_controlled_loops(function, configuration.round_limit);
+			self.invert_head_controlled_loops(function, configuration);
 		}
 
 		region_driver::run_function(function, &mut |mut region| {
