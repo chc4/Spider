@@ -39,13 +39,16 @@ pub const fn is_value(node: &Node) -> bool {
 /// Whether a match only chooses between values, by tests of values.
 #[must_use]
 pub fn is_choice(matcher: &Match) -> bool {
-	matcher.branches.iter().all(|branch| {
-		let nodes = &branch.lock().nodes;
+	matcher.branches.iter().all(|branch| only_tests(&branch.lock().nodes, None))
+}
 
-		nodes.iter().zip(live_nodes(nodes)).all(|(node, is_live)| match node {
-			_ if !is_live => true,
-			Node::Match(inner) => is_choice(&inner.lock()),
-			node => is_value(node) || is_test(node),
-		})
+/// Whether a branch only chooses between values, by tests of values, apart from what its node `except`
+/// does.
+#[must_use]
+pub fn only_tests(nodes: &[Node], except: Option<u32>) -> bool {
+	(0..).zip(nodes).zip(live_nodes(nodes)).all(|((id, node), is_live)| match node {
+		_ if !is_live || Some(id) == except => true,
+		Node::Match(inner) => is_choice(&inner.lock()),
+		node => is_value(node) || is_test(node),
 	})
 }

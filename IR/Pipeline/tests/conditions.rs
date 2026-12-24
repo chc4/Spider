@@ -64,6 +64,7 @@ impl Term {
 					BinaryOperator::ExclusiveOr => lhs ^ rhs,
 					BinaryOperator::Add => lhs.wrapping_add(rhs),
 					BinaryOperator::Subtract => lhs.wrapping_sub(rhs),
+					BinaryOperator::Divide { is_signed: false } => (lhs.cast_unsigned() / rhs.cast_unsigned()).cast_signed(),
 					other => panic!("no program has {other:?}"),
 				}
 			}
@@ -192,10 +193,16 @@ fn after_passes(program: &Term) -> Arc<Mutex<Function>> {
 /// A program after no more than `rewrite_limit` rewrites, and how many there were.
 fn after_rewrites(program: &Term, rewrite_limit: usize) -> (Arc<Mutex<Function>>, usize) {
 	let function = Function::create(ARGUMENTS, |nodes, arguments| vec![program.add(nodes, arguments, ARGUMENTS)]);
+	let count = run(&function, rewrite_limit);
+	(function, count)
+}
+
+/// Runs the passes for no more than `rewrite_limit` rewrites, and gives how many there were.
+fn run(function: &Arc<Mutex<Function>>, rewrite_limit: usize) -> usize {
 	let configuration = OptimizationConfiguration { optimizations: Optimizations::all(), round_limit: ROUNDS, rewrite_limit };
 	let mut optimizer = Optimizer::new();
-	optimizer.run(&function, &configuration, &mut |_, _| Simplified::default());
-	(function, optimizer.rewrites().len())
+	optimizer.run(function, &configuration, &mut |_, _| Simplified::default());
+	optimizer.rewrites().len()
 }
 
 fn term(function: &Mutex<Function>) -> Term {
@@ -217,24 +224,34 @@ fn constant() -> impl Strategy<Value = Term> {
 }
 
 fn comparison(arguments: u16) -> impl Strategy<Value = Term> {
+	comparison_with(arguments, prop_oneof![5 => constant(), 1 => (0..arguments).prop_map(Term::Argument)].boxed())
+}
+
+fn comparison_with(arguments: u16, other: BoxedStrategy<Term>) -> impl Strategy<Value = Term> {
 	let operator = prop_oneof![
 		4 => Just(CompareOperator::Equal),
 		2 => Just(CompareOperator::NotEqual),
 		1 => any::<bool>().prop_map(|is_signed| CompareOperator::LessThan { is_signed }),
 		1 => any::<bool>().prop_map(|is_signed| CompareOperator::LessThanEqual { is_signed }),
 	];
-	(operator, 0..arguments, prop_oneof![5 => constant(), 1 => (0..arguments).prop_map(Term::Argument)], any::<bool>()).prop_map(
-		|(operator, port, other, is_swapped)| {
-			let (lhs, rhs) = (Box::new(Term::Argument(port)), Box::new(other));
-			if is_swapped { Term::Compare(operator, rhs, lhs) } else { Term::Compare(operator, lhs, rhs) }
-		},
-	)
+	(operator, 0..arguments, other, any::<bool>()).prop_map(|(operator, port, other, is_swapped)| {
+		let (lhs, rhs) = (Box::new(Term::Argument(port)), Box::new(other));
+		if is_swapped { Term::Compare(operator, rhs, lhs) } else { Term::Compare(operator, lhs, rhs) }
+	})
 }
 
 fn condition(arguments: u16) -> impl Strategy<Value = Term> {
 	comparison(arguments).prop_recursive(3, 6, 2, |inner| {
 		let operator = prop_oneof![Just(BinaryOperator::And), Just(BinaryOperator::Or), Just(BinaryOperator::ExclusiveOr)];
 		(operator, inner.clone(), inner).prop_map(|(operator, lhs, rhs)| Term::Binary(operator, Box::new(lhs), Box::new(rhs)))
+	})
+}
+
+/// A division, which can trap and so is work that no pass copies or does where it was not done.
+fn work(arguments: u16) -> impl Strategy<Value = Term> {
+	(0..arguments, 2..9).prop_map(|(port, divisor)| {
+		let operator = BinaryOperator::Divide { is_signed: false };
+		Term::Binary(operator, Box::new(Term::Argument(port)), Box::new(Term::Constant(divisor)))
 	})
 }
 
@@ -293,7 +310,7 @@ fn path_read_on_one_way(arguments: u16, arm: BoxedStrategy<Term>) -> BoxedStrate
 
 /// Nested selects of constants, arguments, conditions and what `leaf` makes.
 fn selects(arguments: u16, leaf: BoxedStrategy<Term>) -> BoxedStrategy<Term> {
-	let value = prop_oneof![constant(), (0..arguments).prop_map(Term::Argument), condition(arguments)].boxed();
+	let value = prop_oneof![constant(), (0..arguments).prop_map(Term::Argument), condition(arguments), work(arguments)].boxed();
 	let on_path = dispatch(move |count| path(arguments, count), value.clone());
 	let leaf = prop_oneof![3 => value.clone(), 1 => leaf, 1 => on_path, 1 => path_read_on_one_way(arguments, value)];
 	leaf.prop_recursive(3, 8, 2, move |inner| {
@@ -364,6 +381,27 @@ fn respelled(term: &Term, choices: &mut impl Iterator<Item = u8>) -> Term {
 	}
 }
 
+/// Adds a match that gives path 1 as soon as a test holds, and otherwise path 0 and a value.
+fn add_tests_in_a_row(nodes: &mut Vec<Node>, arguments: u32, tests: &[Term], value: &Term) -> u32 {
+	let [test, rest @ ..] = tests else { panic!("there is a test") };
+	let condition = test.add(nodes, arguments, ARGUMENTS);
+	let passed = (0..ARGUMENTS).map(|port| Link(arguments, port)).collect();
+	Match::add_if_into(
+		nodes,
+		passed,
+		condition,
+		|nodes, arguments| {
+			if rest.is_empty() {
+				vec![value.add(nodes, arguments, ARGUMENTS), Node::add_path_into(nodes, Some(0))]
+			} else {
+				let id = add_tests_in_a_row(nodes, arguments, rest, value);
+				vec![Link(id, 0), Link(id, 1)]
+			}
+		},
+		|nodes, _| vec![Node::add_i32_into(nodes, 0), Node::add_path_into(nodes, Some(1))],
+	)
+}
+
 /// Every pair of values that the arguments are tested with.
 fn inputs() -> impl Iterator<Item = [i32; 2]> {
 	VALUES.into_iter().flat_map(|x| VALUES.map(|y| [x, y]))
@@ -404,6 +442,30 @@ proptest! {
 	fn a_condition_has_one_form_however_it_is_written(condition in condition(ARGUMENTS), choices in prop::collection::vec(0..6_u8, 32)) {
 		let other = respelled(&condition, &mut choices.into_iter().chain(std::iter::repeat(5)));
 		prop_assert_eq!(optimized(&condition), optimized(&other), "{:?}", other);
+	}
+
+	/// The other form chooses a path by tests in a row, and works where they all fail, before a match on
+	/// the path. The tests are against constants, since the passes do not relate `a < b` to `b < a`.
+	#[test]
+	fn an_arm_that_several_tests_lead_to_has_one_form(
+		tests in prop::collection::vec(comparison_with(ARGUMENTS, constant().boxed()), 2..4), shared in work(ARGUMENTS), otherwise in work(ARGUMENTS)
+	) {
+		let any = |lhs, rhs| Term::Binary(BinaryOperator::Or, Box::new(lhs), Box::new(rhs));
+		let whole = Term::Select(Box::new(tests.iter().cloned().reduce(any).unwrap()), vec![otherwise.clone(), shared.clone()]);
+		let jumps = Function::create(ARGUMENTS, |nodes, arguments| {
+			let first = add_tests_in_a_row(nodes, arguments, &tests, &otherwise);
+			let passed = (0..ARGUMENTS).map(|port| Link(arguments, port)).chain([Link(first, 0)]).collect();
+			let second = Match::create(passed, Link(first, 1), |parent, count| {
+				let otherwise = Branch::create(parent.clone(), count, |_, arguments| vec![Link(arguments, ARGUMENTS)]);
+				let shared = Branch::create(parent.clone(), count, |nodes, arguments| vec![shared.add(nodes, arguments, count)]);
+				vec![otherwise, shared]
+			});
+			second.lock().is_on_path = true;
+			nodes.push(Node::Match(second));
+			vec![Link(u32::try_from(nodes.len() - 1).unwrap(), 0)]
+		});
+		run(&jumps, usize::MAX);
+		prop_assert_eq!(term(&jumps), optimized(&whole));
 	}
 
 	#[test]

@@ -6,7 +6,8 @@
 //! on one condition are the plainest case: each branch of the first decides the same one of the second.
 //!
 //! Work is never copied, so a match stays where it is when several places take a branch that does
-//! work. It also stays when a value that it uses is made from the outputs of the earlier match.
+//! work. It also stays when a value that it uses is made from the outputs of the earlier match. When no
+//! match can move, `place_work` moves work the other way.
 
 use alloc::sync::{Arc, Weak};
 
@@ -33,8 +34,22 @@ use crate::{
 	},
 };
 
+mod place_work;
+
 fn index(id: u32) -> usize {
 	usize::try_from(id).unwrap()
+}
+
+/// The argument by which the branches of a match have `link`, whose source this is. A value has one
+/// argument, so that branches that pass it on are seen to give the same.
+fn argument(matcher: &mut Match, link: Link) -> Link {
+	let port = matcher.arguments.iter().position(|&argument| argument == link).unwrap_or_else(|| {
+		matcher.arguments.push(link);
+
+		matcher.arguments.len() - 1
+	});
+
+	Link(Branch::ARGUMENTS_ID, u16::try_from(port).unwrap())
 }
 
 /// Whether the value of `link` is made from an output of the node `id`.
@@ -210,11 +225,13 @@ impl Earlier {
 		mut put: impl FnMut(usize, &mut Vec<Node>, &[Link]) -> Vec<Link>,
 	) -> Vec<Link> {
 		let mut matcher = self.matcher.lock();
-		let first_argument = matcher.argument_count();
 		let first_output = matcher.result_count();
-		let outside = self.outputs.iter().zip(inputs).filter(|(port, _)| port.is_none());
-
-		matcher.arguments.extend(outside.map(|(_, &link)| identity_source(nodes, link)));
+		let outside: Vec<Option<Link>> = self
+			.outputs
+			.iter()
+			.zip(inputs)
+			.map(|(port, &link)| port.is_none().then(|| argument(&mut matcher, identity_source(nodes, link))))
+			.collect();
 
 		let argument_count = matcher.argument_count();
 
@@ -224,11 +241,11 @@ impl Earlier {
 			branch.set_argument_count(argument_count);
 
 			let sources = &branch.results().sources;
-			let mut outside = (first_argument..).map(|port| Link(Branch::ARGUMENTS_ID, port));
 			let inputs: Vec<Link> = self
 				.outputs
 				.iter()
-				.map(|&port| port.map_or_else(|| outside.next().unwrap(), |port| sources[usize::from(port)]))
+				.zip(&outside)
+				.map(|(port, outside)| outside.unwrap_or_else(|| sources[usize::from(port.unwrap())]))
 				.collect();
 			let results = put(id, &mut branch.nodes, &inputs);
 
@@ -419,6 +436,35 @@ fn deciding(nodes: &[Node], moved: &Moved<'_>, inputs: &[Link]) -> Option<Earlie
 	})
 }
 
+/// Moves work into one match from the places that it runs from.
+fn move_work(nodes: &mut Vec<Node>) -> Simplified {
+	for id in 0..nodes.len() {
+		let Node::Match(matcher) = &nodes[id] else {
+			continue;
+		};
+		// The match itself is changed in place.
+		let shape = {
+			let matcher = matcher.lock();
+
+			Match {
+				arguments: matcher.arguments.clone(),
+				condition: matcher.condition,
+				is_on_path: matcher.is_on_path,
+				branches: matcher.branches.clone(),
+			}
+		};
+		let mut inputs = shape.arguments.clone();
+		let condition = Condition::of(nodes, shape.condition, &mut inputs);
+		let moved = Moved { matcher: &shape, condition };
+
+		if let Some(moved) = place_work::run(nodes, id, &moved, &inputs) {
+			return moved;
+		}
+	}
+
+	Simplified::default()
+}
+
 /// Moves one match, since the regions that it goes into must be put in order before the next.
 pub fn run(nodes: &mut Vec<Node>) -> Simplified {
 	for id in 0..nodes.len() {
@@ -450,5 +496,5 @@ pub fn run(nodes: &mut Vec<Node>) -> Simplified {
 		return Simplified { changed: true, matches: alloc::vec![earlier.matcher], repeats: Vec::new() };
 	}
 
-	Simplified::default()
+	move_work(nodes)
 }
