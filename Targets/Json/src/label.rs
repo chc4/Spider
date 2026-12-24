@@ -286,7 +286,8 @@ pub fn write(node: &Node, out: &mut dyn Write) -> Result<()> {
 		| Node::MemoryCopy(_)
 		| Node::MemoryDrop(_) => Err(Error::other("node does not have a dynamic name")),
 
-		Node::Path(path) => write!(out, "path {path}"),
+		Node::Path(Some(path)) => write!(out, "path {path}"),
+		Node::Path(None) => write!(out, "no path"),
 		Node::I32(i32) => write!(out, "{i32}_i32"),
 		Node::I64(i64) => write!(out, "{i64}_i64"),
 		Node::F32(f32) => write!(out, "{f32:e}_f32"),

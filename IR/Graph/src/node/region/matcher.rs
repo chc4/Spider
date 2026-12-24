@@ -12,12 +12,14 @@ pub struct Match {
 	pub arguments: Vec<Link>,
 	/// The condition link.
 	pub condition: Link,
+	/// Whether the condition is a path, and not an integer.
+	pub is_on_path: bool,
 	/// The branch regions.
 	pub branches: Vec<Arc<Mutex<Branch>>>,
 }
 
 impl Match {
-	/// Creates a detached match region.
+	/// Creates a detached match region on an integer.
 	#[must_use = "detached regions are dropped unless the returned handle is retained"]
 	pub fn create<F>(arguments: Vec<Link>, condition: Link, initializer: F) -> Arc<Mutex<Self>>
 	where
@@ -38,6 +40,7 @@ impl Match {
 			Mutex::new(Self {
 				arguments,
 				condition,
+				is_on_path: false,
 				branches,
 			})
 		};
@@ -131,7 +134,7 @@ impl Match {
 	/// Panics if any branch is not finalized.
 	#[must_use]
 	pub fn duplicate(&self) -> Arc<Mutex<Self>> {
-		Self::create(self.arguments.clone(), self.condition, |parent, _| {
+		let duplicate = Self::create(self.arguments.clone(), self.condition, |parent, _| {
 			self.branches
 				.iter()
 				.map(|branch| {
@@ -140,7 +143,10 @@ impl Match {
 					branch.lock().duplicate(parent)
 				})
 				.collect()
-		})
+		});
+
+		duplicate.lock().is_on_path = self.is_on_path;
+		duplicate
 	}
 
 	/// Visits each outer link (arguments, condition).

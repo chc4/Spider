@@ -209,6 +209,16 @@ impl ControlFlowGraph {
 		matches!(self.instructions(id), &[Instruction::PathConstant(PathConstant { destination, .. })] if destination == name as u16)
 	}
 
+	/// Returns the named variable that chooses the block's successor, if it is a selection.
+	#[must_use]
+	pub fn selection(&self, id: u16) -> Option<Name> {
+		let &[Instruction::LocalBranch(LocalBranch { source })] = self.instructions(id) else {
+			return None;
+		};
+
+		Name::PATHS.into_iter().find(|&name| name as u16 == source)
+	}
+
 	/// Adds a no-operation basic block and returns its block identifier.
 	pub fn add_no_operation(&mut self) -> u16 {
 		let Ok(id) = self.basic_blocks.len().try_into() else {
@@ -237,7 +247,18 @@ impl ControlFlowGraph {
 	pub fn add_assignment(&mut self, name: Name, path: u16) -> u16 {
 		let path_constant = Instruction::PathConstant(PathConstant {
 			destination: name as u16,
-			path,
+			path: Some(path),
+		});
+
+		self.add_instruction(path_constant)
+	}
+
+	/// Adds an instruction that no selection reads the variable after, and returns its block
+	/// identifier.
+	pub fn add_unread(&mut self, name: Name) -> u16 {
+		let path_constant = Instruction::PathConstant(PathConstant {
+			destination: name as u16,
+			path: None,
 		});
 
 		self.add_instruction(path_constant)

@@ -226,6 +226,15 @@ define_optimizations!(
 		"Branch on a Boolean instead of on its complement, swapping the two branches."
 	),
 	(
+		[ControlFolder],
+		fold_chosen_path,
+		ChosenPathFolding,
+		"fold-chosen-path",
+		One,
+		ControlFolding,
+		"Take a path by the condition that an earlier match chose it by."
+	),
+	(
 		[Isle],
 		complement_boolean_not,
 		ComplementBooleanNot,
@@ -440,6 +449,24 @@ define_optimizations!(
 		Two,
 		IntegerComparisons,
 		"Write each condition in one form, given the branches taken to reach it."
+	),
+	(
+		[],
+		move_chosen_match,
+		ChosenMatchMotion,
+		"move-chosen-match",
+		Two,
+		ControlFolding,
+		"Move a match into the branches of an earlier match that decide which branch it takes, where that copies no work."
+	),
+	(
+		[],
+		number_paths,
+		PathNumbering,
+		"number-paths",
+		Two,
+		ControlFolding,
+		"Number the paths of each selection in the order that the graph chooses them."
 	),
 	(
 		[],

@@ -291,6 +291,7 @@ pub(crate) fn decided(operator: CompareOperator, lhs: Bits, rhs: Bits) -> Option
 
 /// What a pass that rewrites nested regions changed.
 #[must_use = "propagate whether this pass changed the graph"]
+#[derive(Default)]
 pub struct Simplified {
 	/// Whether anything changed, in the region or in a region nested in it.
 	pub changed: bool,

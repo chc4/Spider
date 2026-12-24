@@ -52,10 +52,15 @@ impl IntervalLifter {
 
 	fn lift_loop(&mut self, nodes: &mut Vec<Node>, body: Body<'_>, header: u16, latch: u16) -> u16 {
 		let carried = body.locals.get(header);
+		let chosen = body.graph.selection(header);
+
+		self.slots.forget_paths(nodes, chosen);
+
 		let arguments = self.slots.capture_bindings(carried);
 
 		let repeat = Repeat::add_into(nodes, arguments, |body_nodes, repeat_arguments| {
 			self.slots.rebind_bindings(repeat_arguments, carried);
+			self.slots.forget_paths(body_nodes, chosen);
 			self.slots.run(body_nodes, body.graph.instructions(header));
 
 			let start = if body.graph.is_branch_start(header) {
@@ -112,6 +117,7 @@ impl IntervalLifter {
 		);
 
 		let condition = self.slots.condition();
+		let is_on_path = self.slots.is_on_path();
 		let diamond = Diamond {
 			body,
 			head,
@@ -123,12 +129,16 @@ impl IntervalLifter {
 
 		let arguments = self.slots.capture_bindings(&self.union);
 
-		let matcher = Match::add_into(nodes, arguments, condition, |parent, argument_count| {
+		let region = Match::create(arguments, condition, |parent, argument_count| {
 			body.graph
 				.successors(head)
 				.map(|entry| self.lift_arm(parent, argument_count, diamond, entry))
 				.collect()
 		});
+		let matcher = u32::try_from(nodes.len()).unwrap();
+
+		region.lock().is_on_path = is_on_path;
+		nodes.push(Node::Match(region));
 
 		self.slots
 			.rebind_bindings(matcher, body.locals.get(diamond.merge));

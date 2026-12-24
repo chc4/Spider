@@ -20,6 +20,10 @@ pub enum Name {
 impl Name {
 	/// The number of named variables.
 	pub const COUNT: u16 = Self::D as u16 + 1;
+
+	/// The variables that hold the paths which restructuring chooses. Every way from the start of a
+	/// loop's round to a selection on one assigns it, unless the loop starts with the selection.
+	pub const PATHS: [Self; 3] = [Self::A, Self::B, Self::C];
 }
 
 /// A local variable assignment.
@@ -43,8 +47,8 @@ pub struct LocalBranch {
 pub struct PathConstant {
 	/// The destination register.
 	pub destination: u16,
-	/// The number of the path among those of the selection.
-	pub path: u16,
+	/// The number of the path among those of the selection, or `None` when no selection reads it.
+	pub path: Option<u16>,
 }
 
 /// A 32-bit integer constant assignment.

@@ -187,14 +187,10 @@ impl Single {
 			graph.replace_edge(entry, selection, assignment);
 
 			if self.entries.len() == 1 {
-				// the exit selector is not read on a continue edge, but it needs a definition on
-				// every path into the latch: 0, a selector value like the others, so the selector
-				// stays within the exits (u16::MAX here made a two-exit selector 0, 1 or 0xFFFF,
-				// hiding that it is a boolean where the loop is left)
-				let dead = graph.add_assignment(Name::C, 0);
+				let unread = graph.add_unread(Name::C);
 
-				graph.add_edge(assignment, dead);
-				graph.add_edge(dead, latch);
+				graph.add_edge(assignment, unread);
+				graph.add_edge(unread, latch);
 			} else {
 				graph.add_edge(assignment, latch);
 			}

@@ -21,6 +21,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::{
+	cell::RefCell,
 	hash::{Hash, Hasher},
 	mem,
 	ops::Range,
@@ -28,7 +29,7 @@ use core::{
 use std::hash::DefaultHasher;
 
 use biodivine_lib_bdd::{Bdd, BddVariable, BddVariableSet};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use ir_graph::{
 	Link, Node, Region,
 	operation::{
@@ -46,7 +47,10 @@ use super::{
 	memory_chain::live_nodes,
 };
 use crate::{
-	analysis::interpret::{argument_count, order},
+	analysis::{
+		interpret::{argument_count, order},
+		work::is_choice,
+	},
 	normalize::identity,
 };
 
@@ -72,7 +76,16 @@ enum Definition {
 	Compare(CompareOperator, Class, Class),
 	/// An `and`, `or` or `xor` of Booleans.
 	Logic(BinaryOperator, Class, Class),
+	Path(Option<u16>),
 	Other,
+}
+
+/// What a value is as a Boolean: a 0/1 value itself, or whether a path is path 1 rather than path 0.
+#[derive(Clone, Copy)]
+enum Truth {
+	/// Nothing reads the path, so it is either.
+	Any,
+	Is(Class),
 }
 
 /// A value that conditions test, ordered by what it is and not by when a walk reaches it, so that the
@@ -122,6 +135,8 @@ struct Value {
 struct Classes {
 	values: Vec<Value>,
 	by_signature: HashMap<(Signature, u16), Class>,
+	/// The outputs of matches that are path 0 or path 1.
+	truths: HashMap<Class, Truth>,
 }
 
 impl Classes {
@@ -181,6 +196,47 @@ impl Classes {
 		self.get(class).bits.must0 <= 1
 	}
 
+	fn logic(&mut self, operator: BinaryOperator, lhs: Class, rhs: Class) -> Class {
+		let operation = BinaryOperation { lhs: Link(lhs, 0), rhs: Link(rhs, 0), kind: Type::I32, operator };
+		self.of(&Node::IntegerBinaryOperation(operation), 0)
+	}
+
+	fn truth(&mut self, class: Class) -> Option<Truth> {
+		match self.get(class).definition {
+			Definition::Path(None) => Some(Truth::Any),
+			Definition::Path(Some(path @ 0..=1)) => Some(Truth::Is(self.of(&Node::I32(path.into()), 0))),
+			_ if self.is_boolean(class) => Some(Truth::Is(class)),
+			_ => self.truths.get(&class).copied(),
+		}
+	}
+
+	/// What an output of a match is as a Boolean, if its condition is one and both branches give one.
+	///
+	/// When a branch also does work, the match stays for that, and testing its condition again would
+	/// only keep what it tested alive across the work.
+	fn chosen_truth(&mut self, matcher: &Match, sources: &[Class]) -> Option<Truth> {
+		let &[condition, on_false, on_true] = sources else {
+			return None;
+		};
+		if !is_choice(matcher) {
+			return None;
+		}
+		let (on_false, on_true) = match (self.truth(on_false)?, self.truth(on_true)?) {
+			(Truth::Any, truth) | (truth, Truth::Any) => return Some(truth),
+			(Truth::Is(on_false), Truth::Is(on_true)) => (on_false, on_true),
+		};
+		let Truth::Is(condition) = self.truth(condition)? else {
+			return None;
+		};
+		let one = self.of(&Node::I32(1), 0);
+		let otherwise = self.logic(BinaryOperator::ExclusiveOr, condition, one);
+		let (lhs, rhs) = (
+			self.logic(BinaryOperator::And, condition, on_true),
+			self.logic(BinaryOperator::And, otherwise, on_false),
+		);
+		Some(Truth::Is(self.logic(BinaryOperator::Or, lhs, rhs)))
+	}
+
 	/// The classes of the outputs of a match or a loop, given the classes that decide each one.
 	fn region_outputs(&mut self, node: &Node, sources: &[Vec<Class>], of: impl Fn(Link) -> Class) -> Vec<Class> {
 		(0..)
@@ -232,6 +288,7 @@ impl Classes {
 		}
 		let definition = match operation {
 			&Node::I32(value) => Definition::Constant(value.cast_unsigned()),
+			&Node::Path(path) => Definition::Path(path),
 			Node::IntegerCompareOperation(compare) if compare.kind == Type::I32 => {
 				Definition::Compare(compare.operator, compare.lhs.0, compare.rhs.0)
 			}
@@ -436,6 +493,8 @@ struct Subjects {
 	values: BTreeMap<Subject, Vec<u64>>,
 	/// The comparisons of two values, as `Classes::positive` gives them.
 	comparisons: Vec<(CompareOperator, Class, Class)>,
+	/// The conditions that are collected. A condition can share its parts many times over.
+	collected: HashSet<Class>,
 }
 
 impl Subjects {
@@ -452,6 +511,9 @@ impl Subjects {
 
 	/// Adds what `class` being nonzero depends on.
 	fn collect(&mut self, classes: &Classes, class: Class) {
+		if !self.collected.insert(class) {
+			return;
+		}
 		match classes.get(class).definition {
 			Definition::Constant(_) => {}
 			Definition::Compare(operator, lhs, rhs) => match classes.tested(operator, lhs, rhs) {
@@ -471,7 +533,7 @@ impl Subjects {
 				self.collect(classes, lhs);
 				self.collect(classes, rhs);
 			}
-			Definition::Other => self.bound(classes, class, core::slice::from_ref(&(1..END))),
+			Definition::Path(_) | Definition::Other => self.bound(classes, class, core::slice::from_ref(&(1..END))),
 		}
 	}
 
@@ -505,6 +567,8 @@ struct Diagrams<'a> {
 	axes: Vec<Axis>,
 	/// That a value is below a bound only if it is below every greater one.
 	domain: Bdd,
+	/// Where each condition holds that `truth` has been asked for.
+	truths: RefCell<HashMap<Class, Bdd>>,
 }
 
 /// Something that a condition tests, with the cells that its tests cut its values into.
@@ -619,7 +683,7 @@ impl<'a> Diagrams<'a> {
 			cells: [false, true].map(|holds| Vec::from([(variable, holds)])).into(),
 		});
 		let axes = value_axes.chain(comparison_axes).collect();
-		Self { classes, set, values, comparisons, axes, domain }
+		Self { classes, set, values, comparisons, axes, domain, truths: RefCell::default() }
 	}
 
 	fn below(&self, class: Class, bound: u64) -> Bdd {
@@ -638,6 +702,15 @@ impl<'a> Diagrams<'a> {
 
 	/// Where `class` is nonzero.
 	fn truth(&self, class: Class) -> Bdd {
+		if let Some(truth) = self.truths.borrow().get(&class) {
+			return truth.clone();
+		}
+		let truth = self.computed_truth(class);
+		self.truths.borrow_mut().insert(class, truth.clone());
+		truth
+	}
+
+	fn computed_truth(&self, class: Class) -> Bdd {
 		match self.classes.get(class).definition {
 			Definition::Constant(value) => {
 				if value == 0 {
@@ -672,7 +745,7 @@ impl<'a> Diagrams<'a> {
 					_ => lhs.xor(&rhs),
 				}
 			}
-			Definition::Other => self.within(class, core::slice::from_ref(&(1..END))),
+			Definition::Path(_) | Definition::Other => self.within(class, core::slice::from_ref(&(1..END))),
 		}
 	}
 
@@ -1065,8 +1138,10 @@ fn in_range(class: Class, range: &Range<u64>, end: u64, is_signed: bool, holds: 
 /// The conditions a walk has seen and the branches it is in.
 struct Walk {
 	classes: Classes,
-	/// The condition of each match around the region, and the branch taken.
+	/// The condition of each match around the region on an integer, and the branch taken.
 	taken: Vec<(Class, u32)>,
+	/// The same for the matches on paths.
+	paths_taken: Vec<(Class, u16)>,
 }
 
 impl Walk {
@@ -1147,7 +1222,7 @@ impl Walk {
 
 	/// Rewrites a region, and gives the classes of its results.
 	fn region(&mut self, nodes: &mut Vec<Node>, arguments: &[Class]) -> (Simplified, Vec<Class>) {
-		let mut simplified = Simplified { changed: false, matches: Vec::new(), repeats: Vec::new() };
+		let mut simplified = Simplified::default();
 		let mut outputs: Vec<Vec<Class>> = nodes.iter().map(|_| Vec::new()).collect();
 		let mut links: HashMap<Class, Link> = HashMap::new();
 		let mut results_of_region = Vec::new();
@@ -1160,7 +1235,20 @@ impl Walk {
 					if is_changed {
 						simplified.matches.push(Arc::clone(region));
 					}
-					self.classes.region_outputs(node, &sources, class)
+					let mut results = self.classes.region_outputs(node, &sources, class);
+					for (result, sources) in results.iter_mut().zip(&sources) {
+						match self.classes.chosen_truth(&region.lock(), sources) {
+							// An integer that every branch gives as a 0/1 value is that condition.
+							Some(Truth::Is(truth)) if sources[1..].iter().all(|&source| self.classes.is_boolean(source)) => {
+								*result = truth;
+							}
+							Some(truth) => {
+								self.classes.truths.insert(*result, truth);
+							}
+							None => {}
+						}
+					}
+					results
 				}
 				Node::Repeat(region) => {
 					let (is_changed, sources) = self.body(region, class);
@@ -1194,9 +1282,17 @@ impl Walk {
 		let (mut changed, mut sources) = (false, alloc::vec![Vec::from([condition]); matcher.result_count().into()]);
 		for (value, branch) in (0..).zip(&matcher.branches) {
 			let mut branch = branch.lock();
-			self.taken.push((condition, value));
+			if matcher.is_on_path {
+				self.paths_taken.push((condition, value));
+			} else {
+				self.taken.push((condition, value.into()));
+			}
 			let (simplified, inner) = self.region(&mut branch.nodes, &arguments);
-			self.taken.pop();
+			if matcher.is_on_path {
+				self.paths_taken.pop();
+			} else {
+				self.taken.pop();
+			}
 			for (sources, inner) in sources.iter_mut().zip(inner) {
 				sources.push(inner);
 			}
@@ -1240,17 +1336,42 @@ impl Walk {
 		if let Some(&(_, value)) = self.taken.iter().find(|&&(condition, _)| condition == class) {
 			return Some(Replacement::Constant(value));
 		}
+		if let Some(&(_, path)) = self.paths_taken.iter().find(|&&(condition, _)| condition == class) {
+			return Some(Replacement::Path(path));
+		}
 		let expression = self.rewritten(class)?;
 		let is_available = expression.subjects().iter().all(|subject| links.contains_key(subject));
 		(is_available && !self.is_written(&expression, link, nodes, outputs)).then_some(Replacement::Expression(expression))
+	}
+
+	/// The condition of a match of two or of a loop's end that is on a path, as a Boolean.
+	fn choice(&self, node: &Node, outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> Option<Expression> {
+		let link = match node {
+			Node::Match(matcher) => {
+				let matcher = matcher.lock();
+				(matcher.is_on_path && matcher.branches.len() == 2).then_some(matcher.condition)?
+			}
+			Node::RepeatResults(results) => results.condition,
+			_ => return None,
+		};
+		let class = outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
+		let &Truth::Is(truth) = self.classes.truths.get(&class)? else {
+			return None;
+		};
+		let expression = self.expression(truth)?;
+		expression.subjects().iter().all(|subject| links.contains_key(subject)).then_some(expression)
 	}
 
 	/// Rewrites every use of a condition that is not a part of a greater one.
 	fn rewrite(&mut self, nodes: &mut Vec<Node>, outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> bool {
 		let mut replacements: HashMap<Link, Option<Replacement>> = HashMap::new();
 		let is_part = |walk: &Self, id: usize| {
-			matches!(nodes[id], Node::Identity(_))
-				|| matches!(outputs[id].as_slice(), &[class] if matches!(walk.classes.get(class).definition, Definition::Logic(..)))
+			let is_logic = |&class: &Class| matches!(walk.classes.get(class).definition, Definition::Logic(..));
+			match nodes[id] {
+				Node::Identity(_) => true,
+				Node::IntegerBinaryOperation(_) => outputs[id].iter().all(is_logic),
+				_ => false,
+			}
 		};
 		let users: Vec<usize> = (0..nodes.len()).filter(|&id| !is_part(self, id)).collect();
 		for &id in &users {
@@ -1258,6 +1379,9 @@ impl Walk {
 				replacements.entry(link).or_insert_with(|| self.replacement(link, nodes, outputs, links));
 			});
 		}
+		let choices: Vec<(usize, Expression)> = (0..nodes.len())
+			.filter_map(|id| Some((id, self.choice(&nodes[id], outputs, links)?)))
+			.collect();
 		let mut added: Vec<Node> = Vec::new();
 		let count = nodes.len();
 		let mut add = |node: Node| {
@@ -1269,6 +1393,7 @@ impl Walk {
 			.filter_map(|(&link, replacement)| {
 				let new = match replacement.as_ref()? {
 					&Replacement::Constant(value) => add(Node::I32(value.cast_signed())),
+					&Replacement::Path(path) => add(Node::Path(Some(path))),
 					Replacement::Expression(expression) => expression.build(&|class| links[&class], &mut add),
 				};
 				Some((link, new))
@@ -1277,11 +1402,24 @@ impl Walk {
 		for &id in &users {
 			nodes[id].for_each_mut_outer(|link| *link = written.get(link).copied().unwrap_or(*link));
 		}
+		for (id, choice) in &choices {
+			let condition = choice.build(&|class| links[&class], &mut add);
+			match &mut nodes[*id] {
+				Node::Match(matcher) => {
+					let mut matcher = matcher.lock();
+					matcher.condition = condition;
+					matcher.is_on_path = false;
+				}
+				Node::RepeatResults(results) => results.condition = condition,
+				_ => unreachable!("only these have a condition"),
+			}
+		}
 		nodes.append(&mut added);
-		if !written.is_empty() {
+		let changed = !written.is_empty() || !choices.is_empty();
+		if changed {
 			remove_unused(nodes);
 		}
-		!written.is_empty()
+		changed
 	}
 }
 
@@ -1301,6 +1439,7 @@ fn remove_unused(nodes: &mut [Node]) {
 enum Replacement {
 	/// The arm that a match around the region took.
 	Constant(u32),
+	Path(u16),
 	Expression(Expression),
 }
 
@@ -1309,9 +1448,9 @@ enum Replacement {
 /// left to the walk of its function, which sees every branch taken to it.
 pub fn simplify(region: &mut Region) -> Simplified {
 	if !matches!(region, Region::Function(_)) {
-		return Simplified { changed: false, matches: Vec::new(), repeats: Vec::new() };
+		return Simplified::default();
 	}
-	let mut walk = Walk { classes: Classes::default(), taken: Vec::new() };
+	let mut walk = Walk { classes: Classes::default(), taken: Vec::new(), paths_taken: Vec::new() };
 	let arguments = walk.classes.arguments(u16::try_from(argument_count(region.nodes())).unwrap());
 	walk.region(region.nodes_mut(), &arguments).0
 }

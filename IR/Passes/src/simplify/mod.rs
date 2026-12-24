@@ -9,6 +9,7 @@ pub mod control_folder;
 pub mod isle;
 pub mod known_bits;
 pub mod memory_chain;
+pub mod path_numbering;
 
 use ir_graph::{
 	Link, Node,

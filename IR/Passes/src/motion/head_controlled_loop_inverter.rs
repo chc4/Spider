@@ -308,6 +308,20 @@ fn remap_inner_head(head_nodes: &mut [Node], head_offset: u32, repetition_result
 	}
 }
 
+/// Whether the condition of the match can be the one to repeat the loop on. A path can when the true
+/// branch repeats, since only an integer has a complement.
+fn has_repeat_condition(repeat: &Repeat, correlation: RepeatMatchCorrelation) -> bool {
+	let RepeatMatchCorrelation::FalseBranchRepeats { match_identifier } = correlation else {
+		return true;
+	};
+	let Node::Match(matcher) = &repeat.nodes[usize::try_from(match_identifier).unwrap()] else {
+		unreachable!("a correlation is with a match")
+	};
+	let is_on_path = matcher.lock().is_on_path;
+
+	!is_on_path
+}
+
 fn build_repeat_condition(
 	nodes: &mut Vec<Node>,
 	selector: Link,
@@ -570,7 +584,9 @@ fn try_invert(
 		};
 		let repeat = repeat.lock();
 		let Some(correlation) = analyze_repeat_matches(&repeat)
-			.find(|&correlation| has_repetition_body(&repeat, correlation))
+			.find(|&correlation| {
+				has_repetition_body(&repeat, correlation) && has_repeat_condition(&repeat, correlation)
+			})
 		else {
 			return false;
 		};

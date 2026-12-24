@@ -11,8 +11,10 @@ use ir_graph::{Node, region::Function, region_driver};
 pub fn into_integers(function: &Arc<Mutex<Function>>) {
 	region_driver::run_function(function, &mut |mut region| {
 		for node in region.nodes_mut() {
-			if let &mut Node::Path(path) = node {
-				*node = Node::I32(path.into());
+			match node {
+				&mut Node::Path(path) => *node = Node::I32(path.unwrap_or(0).into()),
+				Node::Match(matcher) => matcher.lock().is_on_path = false,
+				_ => {}
 			}
 		}
 	});

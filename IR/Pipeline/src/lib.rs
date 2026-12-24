@@ -9,9 +9,9 @@ use parking_lot::Mutex;
 use ir_graph::{Region, Shape, region::Function, region_driver};
 use ir_passes::{
 	catalog::{OptimizationStages, Optimizations},
-	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition},
+	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition, move_chosen_match},
 	normalize::{ConstantIsolator, DeadPortEliminator, TopologicalCompactor, identity},
-	simplify::{CommonNodeEliminator, conditions, control_folder, isle, known_bits, memory_chain},
+	simplify::{CommonNodeEliminator, conditions, control_folder, isle, known_bits, memory_chain, path_numbering},
 };
 
 /// Provide the resolved policy consumed by one optimizer run.
@@ -124,6 +124,13 @@ impl Optimizer {
 			};
 		}
 
+		// The other passes write what is left of a path differently, so they wait until no match moves.
+		pass!(optimizations.move_chosen_match, "move-chosen-match", |_, region| {
+			nested(move_chosen_match(region.nodes_mut()))
+		});
+		if changed {
+			return (changed, simplified);
+		}
 		pass!(optimization_stages.control_folder, "control-folder", |_, region| {
 			control_folder::run(region.nodes_mut(), optimizations)
 		});
@@ -150,6 +157,9 @@ impl Optimizer {
 		});
 		pass!(optimizations.canonicalize_conditions, "conditions", |_, region| {
 			nested(conditions::simplify(region))
+		});
+		pass!(optimizations.number_paths, "number-paths", |_, region| {
+			nested(path_numbering::number(region))
 		});
 		pass!(optimizations.simplify_known_bits, "known-bits", |_, region| {
 			nested(known_bits::simplify(region, optimizations.fold_constant_outputs))

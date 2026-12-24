@@ -53,7 +53,7 @@ macro_rules! foreign_binary_signatures {
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub(crate) enum Signature {
 	Null,
-	Path(u16),
+	Path(Option<u16>),
 	I32(i32),
 	I64(i64),
 	F32(u32),

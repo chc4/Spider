@@ -9,3 +9,6 @@ workspace = true
 [dependencies]
 set.workspace = true
 control-flow-graph.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

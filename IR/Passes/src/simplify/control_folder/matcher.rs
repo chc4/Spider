@@ -18,6 +18,8 @@ pub fn fold(nodes: &mut Vec<Node>, id: usize) -> bool {
 	};
 
 	let index = usize::try_from(selector.cast_unsigned()).unwrap();
+	// A path that names no branch is only given to a match that is not run with it.
+	let index = if matcher.is_on_path && index >= matcher.branches.len() { 0 } else { index };
 	let chosen = Arc::clone(&matcher.branches[index]);
 	let inputs = matcher.arguments.clone();
 

@@ -49,6 +49,7 @@ pub struct SlotFile {
 	locals: Vec<Link>,
 
 	condition: Link,
+	is_on_path: bool,
 	trap: Link,
 	dependencies: DependencyMap,
 }
@@ -59,9 +60,15 @@ impl SlotFile {
 			locals: Vec::new(),
 
 			condition: Link::DANGLING,
+			is_on_path: false,
 			trap: Link::DANGLING,
 			dependencies: DependencyMap::new(),
 		}
+	}
+
+	/// Whether the condition is a path.
+	pub const fn is_on_path(&self) -> bool {
+		self.is_on_path
 	}
 
 	pub const fn condition(&self) -> Link {
@@ -137,9 +144,8 @@ impl SlotFile {
 		let parameters = (1..=to_port(argument_count)).map(|port| Link(arguments, port));
 
 		self.locals.clear();
-		// A loop carries the selections in it, which it assigns before it reads them.
-		let path = Node::add_path_into(nodes, 0);
-		self.locals.extend(iter::repeat_n(path, Name::D as usize));
+		let path = Node::add_path_into(nodes, None);
+		self.locals.extend(iter::repeat_n(path, Name::PATHS.len()));
 		self.locals.push(zero);
 		self.locals.extend(parameters);
 		self.seed_declared_locals(nodes, local_kinds);
@@ -185,6 +191,17 @@ impl SlotFile {
 		self.trap = Link(producer, dependency_count + to_port(live.len()));
 	}
 
+	/// Puts a constant in every path but `chosen`, none of which is read before it is assigned.
+	pub fn forget_paths(&mut self, nodes: &mut Vec<Node>, chosen: Option<Name>) {
+		let path = Node::add_path_into(nodes, None);
+
+		for name in Name::PATHS {
+			if chosen != Some(name) {
+				self.locals[usize::from(name as u16)] = path;
+			}
+		}
+	}
+
 	fn handle_local_set(&mut self, instruction: LocalSet) {
 		let LocalSet {
 			destination,
@@ -198,6 +215,7 @@ impl SlotFile {
 		let LocalBranch { source } = instruction;
 
 		self.condition = self.locals[usize::from(source)];
+		self.is_on_path = usize::from(source) < Name::PATHS.len();
 	}
 
 	fn handle_path_constant(&mut self, nodes: &mut Vec<Node>, instruction: PathConstant) {

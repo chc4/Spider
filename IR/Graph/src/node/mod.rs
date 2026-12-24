@@ -80,8 +80,9 @@ pub enum Node {
 	/// A null reference constant.
 	Null,
 	/// The branch that a match takes, or whether a repeat goes on, chosen before it. It goes to the
-	/// condition of a match or a repeat, through the ports between them, and to nothing else.
-	Path(u16),
+	/// condition of a match or a repeat, through the ports between them, and to nothing else. It is
+	/// `None` where no match or repeat goes on to read it.
+	Path(Option<u16>),
 	/// A 32-bit integer constant.
 	I32(i32),
 	/// A 64-bit integer constant.
@@ -273,7 +274,7 @@ impl Node {
 
 	/// Adds a path constant node to the graph.
 	#[must_use = "inserted nodes without live consumers are dead"]
-	pub fn add_path_into(nodes: &mut Vec<Self>, path: u16) -> Link {
+	pub fn add_path_into(nodes: &mut Vec<Self>, path: Option<u16>) -> Link {
 		let Ok(id) = nodes.len().try_into() else {
 			unreachable!()
 		};

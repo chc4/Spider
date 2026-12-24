@@ -92,6 +92,11 @@ impl BinaryMatch {
 			return None;
 		};
 
+		// A path is no Boolean to compute with.
+		if guard.is_on_path {
+			return None;
+		}
+
 		Some(Self {
 			predicate: guard.condition,
 			arguments: guard.arguments.clone(),
