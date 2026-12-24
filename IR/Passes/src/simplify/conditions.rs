@@ -121,7 +121,7 @@ struct Value {
 #[derive(Default)]
 struct Classes {
 	values: Vec<Value>,
-	by_signature: HashMap<Signature, Class>,
+	by_signature: HashMap<(Signature, u16), Class>,
 }
 
 impl Classes {
@@ -221,12 +221,12 @@ impl Classes {
 		}
 		let mut operation = node.duplicate_operation();
 		operation.for_each_mut_outer(|link| *link = Link(of(*link), 0));
-		Vec::from([self.of(&operation)])
+		(0..node.result_count()).map(|port| self.of(&operation, port)).collect()
 	}
 
-	/// The class of an operation whose operands are classes.
-	fn of(&mut self, operation: &Node) -> Class {
-		let signature = Signature::of(operation).expect("the operation determines its value");
+	/// The class of an output of an operation whose operands are classes.
+	fn of(&mut self, operation: &Node, port: u16) -> Class {
+		let signature = (Signature::of(operation).expect("the operation determines its value"), port);
 		if let Some(&class) = self.by_signature.get(&signature) {
 			return class;
 		}
@@ -245,15 +245,15 @@ impl Classes {
 			}
 			_ => Definition::Other,
 		};
-		let bits = known_bits::operation(operation, 0, |link| self.get(link.0).bits);
+		let bits = known_bits::operation(operation, port, |link| self.get(link.0).bits);
 		let mut operands = Vec::new();
 		let mut by_fingerprint = operation.duplicate_operation();
 		by_fingerprint.for_each_mut_outer(|link| {
 			operands.push(link.0);
 			link.0 = self.get(link.0).origin.fingerprint;
 		});
-		let fingerprint = digest(Signature::of(&by_fingerprint).expect("the operation determines its value"));
-		let origin = Origin { place: Place::Other, depth: self.depth_over(&operands), port: 0, fingerprint };
+		let fingerprint = digest((Signature::of(&by_fingerprint).expect("the operation determines its value"), port));
+		let origin = Origin { place: Place::Other, depth: self.depth_over(&operands), port, fingerprint };
 		let class = self.add(origin, definition, bits);
 		self.by_signature.insert(signature, class);
 		class
@@ -1085,7 +1085,7 @@ impl Walk {
 		let class = |link: Link| outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
 		match (expression, &nodes[usize::try_from(link.0).unwrap()]) {
 			(_, Node::BranchArguments(_) | Node::RepeatArguments(_) | Node::FunctionArguments(_)) => {
-				let mut add = |node: Node| Link(self.classes.of(&node), 0);
+				let mut add = |node: Node| Link(self.classes.of(&node, 0), 0);
 				expression.build(&|class| Link(class, 0), &mut add).0 == class(link)
 			}
 			(&Expression::Value(value), _) => value == class(link),
