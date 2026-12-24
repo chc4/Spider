@@ -85,6 +85,9 @@ pub struct Apply {
 	pub arguments: Vec<Link>,
 	/// The number of results produced.
 	pub result_count: u16,
+	/// Whether the function acts on no state but what it is given. Its order with other calls matters,
+	/// and its order with the accesses of any memory, table or global does not.
+	pub is_independent: bool,
 }
 
 impl Apply {
@@ -103,6 +106,7 @@ impl Apply {
 			function,
 			arguments,
 			result_count,
+			is_independent: false,
 		});
 
 		nodes.push(node);
@@ -119,7 +123,8 @@ impl Apply {
 	handle_sources!(
 		(function, link),
 		(arguments, link_list),
-		(result_count, ignore)
+		(result_count, ignore),
+		(is_independent, ignore)
 	);
 }
 

@@ -157,13 +157,13 @@ impl ExpressionBuilder {
 		self.stack_builder.jump_to_level(id, 0, 0);
 	}
 
-	fn handle_call(&mut self, function: u32, kind: &FuncType, resources: u64) {
+	fn handle_call(&mut self, function: u32, kind: &FuncType, resources: u64, is_independent: bool) {
 		let function = function.try_into().unwrap();
 		let (destinations, sources) = self.stack_builder.load_function_type(kind);
 
 		self.code_builder.add_ref_function(SHARED_LOCAL, function);
 		self.code_builder
-			.add_call(destinations, sources, SHARED_LOCAL, resources);
+			.add_call(destinations, sources, SHARED_LOCAL, resources, is_independent);
 	}
 
 	fn handle_call_indirect(&mut self, table: u32, kind: &FuncType) {
@@ -175,7 +175,7 @@ impl ExpressionBuilder {
 
 		self.code_builder.add_table_get(SHARED_LOCAL, function);
 		self.code_builder
-			.add_call(destinations, sources, SHARED_LOCAL, 0);
+			.add_call(destinations, sources, SHARED_LOCAL, 0, false);
 	}
 
 	const fn handle_drop(&mut self) {
@@ -743,6 +743,7 @@ impl ExpressionBuilder {
 					function_index,
 					types.get_function_type(function_index),
 					types.get_resources(function_index),
+					types.is_independent(function_index),
 				);
 			}
 			Operator::CallIndirect {

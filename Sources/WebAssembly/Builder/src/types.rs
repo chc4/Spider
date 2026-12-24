@@ -5,6 +5,7 @@ pub struct Types {
 	sub_types: Vec<SubType>,
 	functions: Vec<u32>,
 	resources: Vec<u64>,
+	independent: Vec<u32>,
 }
 
 impl Types {
@@ -15,6 +16,7 @@ impl Types {
 			sub_types: Vec::new(),
 			functions: Vec::new(),
 			resources: Vec::new(),
+			independent: Vec::new(),
 		}
 	}
 
@@ -23,6 +25,7 @@ impl Types {
 		self.sub_types.clear();
 		self.functions.clear();
 		self.resources.clear();
+		self.independent.clear();
 	}
 
 	/// Sets the resources each function acts on, by function index (bit i: resource i).
@@ -38,6 +41,17 @@ impl Types {
 			.and_then(|f| self.resources.get(f))
 			.copied()
 			.unwrap_or(0)
+	}
+
+	/// Sets the functions that act on no state but their resources.
+	pub fn set_independent(&mut self, functions: Vec<u32>) {
+		self.independent = functions;
+	}
+
+	#[must_use]
+	/// Returns whether a function is declared to act on no state but its resources.
+	pub fn is_independent(&self, function: u32) -> bool {
+		self.independent.contains(&function)
 	}
 
 	/// Adds sub types from a recursion group section.

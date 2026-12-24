@@ -488,6 +488,15 @@ define_optimizations!(
 	),
 	(
 		[],
+		weaken_order,
+		OrderWeakening,
+		"weaken-order",
+		Two,
+		DeadStoreElimination,
+		"Drop the order between a call and the state that it is declared not to act on."
+	),
+	(
+		[],
 		eliminate_dead_stores,
 		EliminateDeadStores,
 		"eliminate-dead-stores",

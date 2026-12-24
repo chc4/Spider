@@ -252,6 +252,16 @@ impl<'data> Module<'data> {
 					self.resources.push((function, mask));
 				}
 			}
+			// `spider.independent`: a count, then the index of each import that acts on no memory, table
+			// or global, all LEB128
+			Payload::CustomSection(section) if section.name() == "spider.independent" => {
+				let data = section.data();
+				let mut at = 0;
+				let count = read_uleb(data, &mut at);
+				let functions = (0..count).map(|_| u32::try_from(read_uleb(data, &mut at)).unwrap());
+
+				types.set_independent(functions.collect());
+			}
 			Payload::Version { .. }
 			| Payload::DataCountSection { .. }
 			| Payload::CustomSection(_)

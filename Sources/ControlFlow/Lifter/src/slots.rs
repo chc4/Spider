@@ -304,6 +304,7 @@ impl SlotFile {
 			sources,
 			function: callee,
 			resources,
+			is_independent,
 		} = instruction;
 
 		let closure = self.locals[usize::from(callee)];
@@ -327,6 +328,10 @@ impl SlotFile {
 			arguments,
 			results + to_port(ids.len()) + 1,
 		);
+
+		if let Node::Apply(apply) = &mut nodes[usize::try_from(call).unwrap()] {
+			apply.is_independent = is_independent;
+		}
 
 		for (k, &id) in ids.iter().enumerate() {
 			self.dependencies.set(

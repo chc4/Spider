@@ -99,6 +99,8 @@ pub struct Call {
 	/// The resources the callee acts on (bit i: resource i), each passed in as a state edge and
 	/// its next version taken back (see `ReferenceType::Resource`).
 	pub resources: u64,
+	/// Whether the callee acts on no state but its resources.
+	pub is_independent: bool,
 }
 
 /// A reference null check instruction.

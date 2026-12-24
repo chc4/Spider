@@ -455,6 +455,7 @@ impl Lowering<'_> {
 					(parameters, parameters + inputs),
 					SCRATCH,
 					0,
+					false,
 				);
 
 				if let Some(output) = op.output {
@@ -722,6 +723,7 @@ impl Lowering<'_> {
 			(base, base + interface + extra),
 			SCRATCH,
 			0,
+			false,
 		);
 	}
 
