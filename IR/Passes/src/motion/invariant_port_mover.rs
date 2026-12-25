@@ -83,6 +83,34 @@ fn merge_twins(nodes: &[Node], repeat: &mut Repeat) -> (Vec<(u16, u16)>, bool) {
 	(twins, changed)
 }
 
+/// For each output of a loop, the output to use for it. A loop gives what its last round hands on, so
+/// outputs that every round hands one value on to are one value, wherever their carries start. The one
+/// used is the first whose carry the body reads, which leaves the others without a use.
+fn output_holders(repeat: &Repeat) -> Vec<u16> {
+	let results = &repeat.results().sources;
+	let mut is_read = vec![false; results.len()];
+
+	for node in &repeat.nodes {
+		node.for_each_outer(|link| {
+			if link.0 == Repeat::ARGUMENTS_ID {
+				is_read[usize::from(link.1)] = true;
+			}
+		});
+	}
+
+	let next = |port: u16| results[usize::from(port)];
+	let ports = 0..repeat.result_count();
+
+	ports
+		.clone()
+		.map(|port| {
+			let mut same = ports.clone().filter(|&other| is_same(&repeat.nodes, next(other), next(port)));
+
+			same.clone().find(|&other| is_read[usize::from(other)]).or_else(|| same.next()).unwrap_or(port)
+		})
+		.collect()
+}
+
 impl InvariantPortMover {
 	/// Creates a new invariant port mover.
 	#[must_use]
@@ -140,6 +168,14 @@ impl InvariantPortMover {
 		}
 
 		let (twins, is_merged) = merge_twins(nodes, &mut guard);
+
+		for (port, holder) in (0_u16..).zip(output_holders(&guard)) {
+			if holder != port {
+				let holder = self.resolve_replacement(Link(identifier, holder));
+
+				self.replacements.entry(Link(identifier, port)).or_insert(holder);
+			}
+		}
 
 		for (port, twin) in twins {
 			let twin = self.resolve_replacement(Link(identifier, twin));

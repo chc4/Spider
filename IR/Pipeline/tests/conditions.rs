@@ -539,6 +539,19 @@ proptest! {
 	}
 
 	#[test]
+	fn what_a_loop_gives_does_not_depend_on_a_start_that_no_round_reads(repeat in repeat(), start in -2..3_i32, taken in any::<prop::sample::Index>()) {
+		let Term::Loop { initial, results, condition, .. } = repeat else { panic!("only a loop has carries") };
+		let port = u16::try_from(taken.index(initial.len())).unwrap();
+		let count = u16::try_from(initial.len()).unwrap();
+		let mut more = (initial.clone(), results.clone());
+		more.0.push(Term::Constant(start));
+		more.1.push(results[usize::from(port)].clone());
+		let read = Term::Loop { initial, results, condition: condition.clone(), port };
+		let unread = Term::Loop { initial: more.0, results: more.1, condition, port: count };
+		prop_assert_eq!(optimized(&read), optimized(&unread));
+	}
+
+	#[test]
 	fn a_value_from_the_round_before_is_not_that_of_this_round(repeat in repeat(), start in 0..ARGUMENTS, late in any::<prop::sample::Index>(), divisor in 2..9) {
 		let Term::Loop { mut initial, mut results, condition, .. } = repeat else { panic!("only a loop has carries") };
 		let count = u16::try_from(initial.len()).unwrap();
