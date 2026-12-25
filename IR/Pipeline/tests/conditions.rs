@@ -106,6 +106,17 @@ impl Term {
 		}
 	}
 
+	/// Whether it reads argument `port`.
+	fn reads(&self, port: u16) -> bool {
+		match self {
+			Self::Argument(argument) => *argument == port,
+			Self::Constant(_) | Self::Path(_) => false,
+			Self::Compare(_, lhs, rhs) | Self::Binary(_, lhs, rhs) => lhs.reads(port) || rhs.reads(port),
+			Self::Select(condition, arms) => condition.reads(port) || arms.iter().any(|arm| arm.reads(port)),
+			Self::Loop { initial, .. } => initial.iter().any(|initial| initial.reads(port)),
+		}
+	}
+
 	/// Whether it gives a path, which only a condition reads.
 	fn is_path(&self) -> bool {
 		match self {
@@ -710,6 +721,44 @@ proptest! {
 		for arguments in [[0, 0], [0, 1], [1, 0], [1, 1]] {
 			prop_assert_eq!(program.eval(&arguments), optimized.eval(&arguments));
 		}
+	}
+
+	/// One carry is another value where nothing reads it: after the last round if only the rounds read it,
+	/// and after the others if only the code after the loop does.
+	#[test]
+	fn a_carry_is_only_what_the_rounds_or_the_code_after_the_loop_read(
+		repeat in repeat(), other in constant(), next in prop_oneof![constant(), (0..ARGUMENTS + 2).prop_map(Term::Argument)]
+	) {
+		let Term::Loop { initial, mut results, condition, port } = repeat else { unreachable!() };
+		let (round, value) = (usize::from(ARGUMENTS), usize::from(ARGUMENTS + 1));
+		// A branch does no work, which would be done in fewer rounds.
+		results[value] = next;
+		let repeat = Term::Loop { initial: initial.clone(), results: results.clone(), condition: condition.clone(), port };
+		let unread = if usize::from(port) == round {
+			value
+		} else if results.iter().chain([condition.as_ref()]).any(|term| term.reads(ARGUMENTS + 1)) {
+			round
+		} else {
+			usize::from(port)
+		};
+		let mut chosen = results.clone();
+		let mut arms = vec![other, results[unread].clone()];
+		if unread == usize::from(port) {
+			arms.swap(0, 1);
+		}
+		chosen[unread] = Term::Select(condition.clone(), arms);
+		let chosen = Term::Loop { initial, results: chosen, condition, port };
+		prop_assert_eq!(optimized(&chosen), optimized(&repeat));
+	}
+
+	/// A loop on 1 never ends, so the two are compared and not run.
+	#[test]
+	fn a_loop_on_one_path_is_on_the_number(repeat in repeat(), goes_on in 0..2_u16) {
+		let on = |chosen: Term| {
+			let Term::Loop { initial, results, port, .. } = repeat.clone() else { unreachable!() };
+			Term::Loop { initial, results, condition: Box::new(chosen), port }
+		};
+		prop_assert_eq!(optimized(&on(Term::Path(Some(goes_on)))), optimized(&on(Term::Constant(goes_on.into()))));
 	}
 
 	#[test]

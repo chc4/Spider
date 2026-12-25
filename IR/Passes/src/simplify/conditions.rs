@@ -54,6 +54,8 @@ use crate::{
 	normalize::identity,
 };
 
+mod carries;
+
 /// The most variables of a diagram. A condition that needs more stays as it is written.
 const VARIABLE_LIMIT: usize = 32;
 
@@ -1239,7 +1241,9 @@ impl Walk {
 	}
 
 	/// Rewrites a region, and gives the classes of its results.
-	fn region(&mut self, nodes: &mut Vec<Node>, arguments: &[Class]) -> (Simplified, Vec<Class>) {
+	/// `is_used` says of each output of a loop whether anything after it is of that output, when the
+	/// region is the loop's body.
+	fn region(&mut self, nodes: &mut Vec<Node>, arguments: &[Class], is_used: &[bool]) -> (Simplified, Vec<Class>) {
 		let mut simplified = Simplified::default();
 		let mut outputs: Vec<Vec<Class>> = nodes.iter().map(|_| Vec::new()).collect();
 		let mut links: HashMap<Class, Link> = HashMap::new();
@@ -1269,7 +1273,8 @@ impl Walk {
 					results
 				}
 				Node::Repeat(region) => {
-					let (is_changed, sources) = self.body(region, class);
+					let count = region.lock().arguments.len();
+					let (is_changed, sources) = self.body(region, class, &used_outputs(nodes, id, count));
 					if is_changed {
 						simplified.repeats.push(Arc::clone(region));
 					}
@@ -1288,7 +1293,8 @@ impl Walk {
 			}
 			outputs[id] = results;
 		}
-		simplified.changed = self.rewrite(nodes, &outputs, &links) || !simplified.matches.is_empty() || !simplified.repeats.is_empty();
+		let is_settled = carries::settle(self, nodes, &mut outputs, is_used);
+		simplified.changed = self.rewrite(nodes, &outputs, &links) || is_settled || !simplified.matches.is_empty() || !simplified.repeats.is_empty();
 		(simplified, results_of_region)
 	}
 
@@ -1307,7 +1313,7 @@ impl Walk {
 				self.taken.push((condition, value.into()));
 			}
 			let inner = loop {
-				let (simplified, inner) = self.region(&mut branch.nodes, &arguments);
+				let (simplified, inner) = self.region(&mut branch.nodes, &arguments, &[]);
 				if simplified.changed {
 					identity::remove(&mut branch.nodes);
 					changed = true;
@@ -1348,7 +1354,7 @@ impl Walk {
 
 	/// Whether the body changed, and the classes that decide each output: the initial value and the
 	/// body's result. An argument that every round passes on is the value the loop is given.
-	fn body(&mut self, region: &Mutex<Repeat>, class: impl Fn(Link) -> Class) -> (bool, Vec<Vec<Class>>) {
+	fn body(&mut self, region: &Mutex<Repeat>, class: impl Fn(Link) -> Class, is_used: &[bool]) -> (bool, Vec<Vec<Class>>) {
 		let mut repeat = region.lock();
 		let arguments: Vec<Class> = (0..)
 			.zip(&repeat.arguments)
@@ -1362,7 +1368,7 @@ impl Walk {
 			})
 			.collect();
 		let missing = self.missing.len();
-		let (Simplified { changed, .. }, results) = self.region(&mut repeat.nodes, &arguments);
+		let (Simplified { changed, .. }, results) = self.region(&mut repeat.nodes, &arguments, is_used);
 		// A loop would have to carry them.
 		self.missing.truncate(missing);
 		if changed {
@@ -1407,6 +1413,9 @@ impl Walk {
 			_ => return None,
 		};
 		let class = outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
+		if let (Definition::Path(Some(path)), Node::RepeatResults(_)) = (&self.classes.get(class).definition, node) {
+			return Some(Expression::Constant(*path != 0));
+		}
 		let &Truth::Is(truth) = self.classes.truths.get(&class)? else {
 			return None;
 		};
@@ -1499,6 +1508,26 @@ impl Walk {
 	}
 }
 
+fn index(id: u32) -> usize {
+	usize::try_from(id).unwrap()
+}
+
+/// Which of the first `count` outputs of a node live nodes use.
+fn used_outputs(nodes: &[Node], id: usize, count: usize) -> Vec<bool> {
+	let mut found = alloc::vec![false; count];
+	for (node, is_live) in nodes.iter().zip(live_nodes(nodes)) {
+		if !is_live {
+			continue;
+		}
+		node.for_each_outer(|link| {
+			if usize::try_from(link.0).unwrap() == id {
+				found[usize::from(link.1)] = true;
+			}
+		});
+	}
+	found
+}
+
 /// Puts a constant in place of each node that nothing live uses. A condition that a rewrite replaced
 /// would otherwise stand for the new one when equal nodes are merged.
 fn remove_unused(nodes: &mut [Node]) {
@@ -1528,5 +1557,5 @@ pub fn simplify(region: &mut Region) -> Simplified {
 	}
 	let mut walk = Walk { classes: Classes::default(), taken: Vec::new(), paths_taken: Vec::new(), missing: Vec::new() };
 	let arguments = walk.classes.arguments(u16::try_from(argument_count(region.nodes())).unwrap());
-	walk.region(region.nodes_mut(), &arguments).0
+	walk.region(region.nodes_mut(), &arguments, &[]).0
 }
