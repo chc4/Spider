@@ -11,6 +11,7 @@ pub(crate) mod congruence;
 mod repeat_match_correlation;
 mod successor_finder;
 
+pub mod demand;
 pub mod interpret;
 pub mod known_bits;
 pub mod work;

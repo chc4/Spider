@@ -10,6 +10,8 @@ use ir_graph::{
 	region::{Branch, Match, Repeat},
 };
 
+use crate::analysis::demand::needed_carries;
+
 const UNMARKED: u16 = 0;
 const MARKED: u16 = 1;
 const DEAD: u16 = u16::MAX;
@@ -181,16 +183,45 @@ impl DeadPortEliminator {
 		}
 	}
 
+	/// Makes each carry that nothing needs hand itself on, so that what only it needs is dead. The outputs
+	/// that are used are marked.
+	fn cut_unneeded_carries(&self, repeat: &mut Repeat) -> bool {
+		let handed_on = |port: u16| Link(Repeat::ARGUMENTS_ID, port);
+		let (used, candidates): (Vec<u16>, Vec<u16>) =
+			(0..repeat.result_count()).partition(|&port| self.remap[usize::from(port)] == MARKED);
+		let sources = &repeat.results().sources;
+
+		if candidates.iter().all(|&port| sources[usize::from(port)] == handed_on(port)) {
+			return false;
+		}
+
+		let needed = needed_carries(repeat, &used);
+		let mut cut = false;
+
+		for port in candidates {
+			let source = &mut repeat.results_mut().sources[usize::from(port)];
+
+			if !needed.contains(&port) && *source != handed_on(port) {
+				*source = handed_on(port);
+				cut = true;
+			}
+		}
+
+		cut
+	}
+
 	fn process_repeat(&mut self, id: u32, arc: &Arc<Mutex<Repeat>>, nodes: &mut [Node]) -> bool {
 		self.begin(arc.lock().result_count());
 		self.mark_nodes(nodes, id);
 
 		let mut guard = arc.lock();
 
+		let cut = self.cut_unneeded_carries(&mut guard);
+
 		self.mark_repeat_interior(&guard);
 
 		if !self.build_remap() {
-			return false;
+			return cut;
 		}
 
 		// Trimming precedes the remap so a dying diagonal is gone before it would dangle.

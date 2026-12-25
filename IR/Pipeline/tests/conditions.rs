@@ -606,6 +606,17 @@ proptest! {
 	}
 
 	#[test]
+	fn a_value_that_only_its_own_next_rounds_read_is_not_carried(repeat in repeat(), start in constant(), next in selects(ARGUMENTS + 3, constant().boxed())) {
+		let mut more = repeat.clone();
+		let Term::Loop { initial, results, .. } = &mut more else { panic!("only a loop has carries") };
+		initial.push(start);
+		results.push(next);
+		let [without, with] = [&repeat, &more].map(after_passes);
+		prop_assert_eq!(carry_count(&without), carry_count(&with));
+		prop_assert_eq!(term(&without), term(&with));
+	}
+
+	#[test]
 	fn carries_that_one_branch_leaves_as_they_are_are_one(first in constant(), test in condition(ARGUMENTS + 1), work in work(ARGUMENTS), rounds in 1..=ROUNDS_OF_LOOP, turns in prop::array::uniform2(any::<bool>())) {
 		let (round, value) = (ARGUMENTS, ARGUMENTS + 1);
 		let next = Term::Binary(BinaryOperator::Add, Box::new(Term::Argument(round)), Box::new(Term::Constant(1)));
