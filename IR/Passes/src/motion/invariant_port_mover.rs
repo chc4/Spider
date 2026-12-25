@@ -15,7 +15,7 @@ use ir_graph::{
 	tracer,
 };
 
-use crate::simplify::Signature;
+use crate::analysis::congruence::Values;
 
 /// Moves invariant ports out of control flow regions.
 pub struct InvariantPortMover {
@@ -23,72 +23,30 @@ pub struct InvariantPortMover {
 	visited: Set,
 }
 
-/// Whether two links of a region are one value: one output, or outputs of equal operations.
-fn is_same(nodes: &[Node], a: Link, b: Link) -> bool {
-	let [a, b] = [a, b].map(|link| tracer::identity_source(nodes, link));
-	let signature = |link: Link| Signature::of(&nodes[usize::try_from(link.0).unwrap()]);
-
-	a == b || a.1 == b.1 && signature(a).is_some() && signature(a) == signature(b)
-}
-
-/// The first output that gives the same value as output `port` in every branch.
-fn earlier_twin_output(matcher: &Match, port: u16) -> Option<u16> {
-	(0..port).find(|&other| {
-		matcher.branches.iter().all(|branch| {
-			let branch = branch.lock();
-			let sources = &branch.results().sources;
-
-			is_same(&branch.nodes, sources[usize::from(other)], sources[usize::from(port)])
-		})
-	})
-}
-
-/// The first carry that has the same value as carry `port` in every round: both start as one value, and
-/// each round hands on one value for both or changes neither.
-fn earlier_twin_carry(nodes: &[Node], repeat: &Repeat, port: u16) -> Option<u16> {
-	let results = &repeat.results().sources;
-	let initial = |port: u16| repeat.arguments[usize::from(port)];
-	let next = |port: u16| results[usize::from(port)];
-	let is_kept = |port: u16| tracer::identity_source(&repeat.nodes, next(port)) == Link(Repeat::ARGUMENTS_ID, port);
-
-	(0..port).find(|&other| {
-		is_same(nodes, initial(other), initial(port))
-			&& (is_same(&repeat.nodes, next(other), next(port)) || is_kept(other) && is_kept(port))
-	})
-}
-
-/// Uses the first of the carries that are one value in place of each other one. Gives those, with the
-/// one that each is, and whether the body used any.
-fn merge_twins(nodes: &[Node], repeat: &mut Repeat) -> (Vec<(u16, u16)>, bool) {
-	let mut twins = Vec::new();
+/// Makes the body of a loop read the carry `first[port]` in place of each carry `port`. Returns whether it
+/// read any other.
+fn merge_carries(repeat: &mut Repeat, first: &[u16]) -> bool {
 	let mut changed = false;
 
-	for port in 1..repeat.argument_count() {
-		let Some(twin) = earlier_twin_carry(nodes, repeat, port) else {
-			continue;
-		};
-
-		for node in &mut repeat.nodes {
-			node.for_each_mut_outer(|link| {
-				if *link == Link(Repeat::ARGUMENTS_ID, port) {
-					link.1 = twin;
-					changed = true;
-				}
-			});
-		}
-
-		twins.push((port, twin));
+	for node in &mut repeat.nodes {
+		node.for_each_mut_outer(|link| {
+			if link.0 == Repeat::ARGUMENTS_ID && first[usize::from(link.1)] != link.1 {
+				link.1 = first[usize::from(link.1)];
+				changed = true;
+			}
+		});
 	}
 
-	(twins, changed)
+	changed
 }
 
 /// For each output of a loop, the output to use for it. A loop gives what its last round hands on, so
 /// outputs that every round hands one value on to are one value, wherever their carries start. The one
 /// used is the first whose carry the body reads, which leaves the others without a use.
-fn output_holders(repeat: &Repeat) -> Vec<u16> {
-	let results = &repeat.results().sources;
-	let mut is_read = vec![false; results.len()];
+fn output_holders(repeat: &Repeat, values: &Values) -> Vec<u16> {
+	let first = values.first_ports(&repeat.results().sources);
+	let mut holders: Vec<Option<u16>> = vec![None; first.len()];
+	let mut is_read = vec![false; first.len()];
 
 	for node in &repeat.nodes {
 		node.for_each_outer(|link| {
@@ -98,17 +56,13 @@ fn output_holders(repeat: &Repeat) -> Vec<u16> {
 		});
 	}
 
-	let next = |port: u16| results[usize::from(port)];
-	let ports = 0..repeat.result_count();
+	for (port, &first) in (0_u16..).zip(&first) {
+		if is_read[usize::from(port)] {
+			holders[usize::from(first)].get_or_insert(port);
+		}
+	}
 
-	ports
-		.clone()
-		.map(|port| {
-			let mut same = ports.clone().filter(|&other| is_same(&repeat.nodes, next(other), next(port)));
-
-			same.clone().find(|&other| is_read[usize::from(other)]).or_else(|| same.next()).unwrap_or(port)
-		})
-		.collect()
+	first.iter().map(|&first| holders[usize::from(first)].unwrap_or(first)).collect()
 }
 
 impl InvariantPortMover {
@@ -125,22 +79,27 @@ impl InvariantPortMover {
 		self.replacements.get(&link).copied().unwrap_or(link)
 	}
 
-	fn collect_match_replacements(&mut self, identifier: u32, match_region: &Arc<Mutex<Match>>) {
+	fn collect_match_replacements(&mut self, values: &Values, identifier: u32, match_region: &Arc<Mutex<Match>>) {
 		let guard = match_region.lock();
 
 		for port in 0..guard.result_count() {
 			if let Some(origin) = tracer::trace_match(&guard, port) {
 				self.replacements
 					.insert(Link(identifier, port), self.resolve_replacement(origin));
-			} else if let Some(twin) = earlier_twin_output(&guard, port) {
-				self.replacements.insert(Link(identifier, port), Link(identifier, twin));
+			} else {
+				let output = Link(identifier, port);
+				let first = values.get(output);
+
+				if first != output {
+					self.replacements.insert(output, self.resolve_replacement(first));
+				}
 			}
 		}
 	}
 
 	fn collect_repeat_replacements(
 		&mut self,
-		nodes: &[Node],
+		values: &Values,
 		identifier: u32,
 		repeat_region: &Arc<Mutex<Repeat>>,
 	) -> bool {
@@ -167,9 +126,11 @@ impl InvariantPortMover {
 			}
 		}
 
-		let (twins, is_merged) = merge_twins(nodes, &mut guard);
+		let (carries, inner) = values.of_loop(&guard);
 
-		for (port, holder) in (0_u16..).zip(output_holders(&guard)) {
+		changed |= merge_carries(&mut guard, &carries);
+
+		for (port, holder) in (0_u16..).zip(output_holders(&guard, &inner)) {
 			if holder != port {
 				let holder = self.resolve_replacement(Link(identifier, holder));
 
@@ -177,18 +138,14 @@ impl InvariantPortMover {
 			}
 		}
 
-		for (port, twin) in twins {
-			let twin = self.resolve_replacement(Link(identifier, twin));
-
-			self.replacements.entry(Link(identifier, port)).or_insert(twin);
-		}
-
-		changed || is_merged
+		changed
 	}
 
 	fn collect_replacements(&mut self, nodes: &[Node]) -> bool {
-		self.replacements.clear();
+		let values = Values::of(nodes, &[]);
 		let mut changed = false;
+
+		self.replacements.clear();
 
 		for (index, node) in nodes.iter().enumerate() {
 			let identifier = u32::try_from(index).unwrap();
@@ -199,10 +156,10 @@ impl InvariantPortMover {
 				| Shape::BranchResults(_)
 				| Shape::RepeatResults(_) => {}
 				Shape::Match(match_region) => {
-					self.collect_match_replacements(identifier, match_region);
+					self.collect_match_replacements(&values, identifier, match_region);
 				}
 				Shape::Repeat(repeat_region) => {
-					changed |= self.collect_repeat_replacements(nodes, identifier, repeat_region);
+					changed |= self.collect_repeat_replacements(&values, identifier, repeat_region);
 				}
 			}
 		}

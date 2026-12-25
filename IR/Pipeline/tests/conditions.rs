@@ -539,6 +539,30 @@ proptest! {
 	}
 
 	#[test]
+	fn carries_that_one_branch_leaves_as_they_are_are_one(first in constant(), test in condition(ARGUMENTS + 1), work in work(ARGUMENTS), rounds in 1..=ROUNDS_OF_LOOP, turns in prop::array::uniform2(any::<bool>())) {
+		let (round, value) = (ARGUMENTS, ARGUMENTS + 1);
+		let next = Term::Binary(BinaryOperator::Add, Box::new(Term::Argument(round)), Box::new(Term::Constant(1)));
+		let goes_on = Term::Compare(CompareOperator::LessThan { is_signed: true }, Box::new(next.clone()), Box::new(Term::Constant(rounds)));
+		let arguments = || (0..ARGUMENTS).map(Term::Argument);
+		let carrying = |count: u16| {
+			let handed_on = (0..count).map(|copy| {
+				// A round leaves each copy as it is, or gives it what the other one holds.
+				let kept = value + if count == 2 && turns[usize::from(copy)] { 1 - copy } else { copy };
+				Term::Select(Box::new(test.clone()), vec![Term::Argument(kept), work.clone()])
+			});
+			Term::Loop {
+				initial: arguments().chain([Term::Constant(0)]).chain((0..count).map(|_| first.clone())).collect(),
+				results: arguments().chain([next.clone()]).chain(handed_on).collect(),
+				condition: Box::new(goes_on.clone()),
+				port: value + count - 1,
+			}
+		};
+		let [once, twice] = [1, 2].map(|count| after_passes(&carrying(count)));
+		prop_assert_eq!(carry_count(&once), carry_count(&twice));
+		prop_assert_eq!(term(&once), term(&twice));
+	}
+
+	#[test]
 	fn what_a_loop_gives_does_not_depend_on_a_start_that_no_round_reads(repeat in repeat(), start in -2..3_i32, taken in any::<prop::sample::Index>()) {
 		let Term::Loop { initial, results, condition, .. } = repeat else { panic!("only a loop has carries") };
 		let port = u16::try_from(taken.index(initial.len())).unwrap();

@@ -7,6 +7,7 @@ pub use self::{
 	successor_finder::{Successor, SuccessorFinder},
 };
 
+pub(crate) mod congruence;
 mod repeat_match_correlation;
 mod successor_finder;
 
