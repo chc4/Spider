@@ -11,8 +11,6 @@
 //! Around an independent call this order means nothing, so the memory goes past both fences. An access
 //! before the call and the same access after it are then one graph.
 
-use alloc::vec::Vec;
-
 use hashbrown::HashSet;
 
 use ir_graph::{Link, Node, tracer::identity_source};

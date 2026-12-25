@@ -404,6 +404,21 @@ impl Expression {
 		}
 	}
 
+	/// Whether it is the negative one of itself and its complement: an `and`, a test of what a value is
+	/// not, or an `xor` whose last part is negative, as only that part differs in the complement.
+	/// `is_boolean` holds for the classes of 0/1 values.
+	fn is_negative(&self, is_boolean: &impl Fn(Class) -> bool) -> bool {
+		match self {
+			Self::Constant(_) | Self::Value(_) => false,
+			&Self::Test { operator: CompareOperator::Equal, class, constant: 0, .. } => is_boolean(class),
+			Self::Test { operator, .. } | Self::Comparison(operator, ..) => {
+				matches!(operator, CompareOperator::NotEqual | CompareOperator::LessThanEqual { .. })
+			}
+			Self::Logic(BinaryOperator::ExclusiveOr, _, last) => last.is_negative(is_boolean),
+			Self::Logic(operator, ..) => *operator == BinaryOperator::And,
+		}
+	}
+
 	/// Adds the nodes that compute it, where `link` gives the value of a class and `add` adds a
 	/// node.
 	fn build(&self, link: &impl Fn(Class) -> Link, add: &mut impl FnMut(Node) -> Link) -> Link {
@@ -1143,6 +1158,8 @@ struct Walk {
 	taken: Vec<(Class, u32)>,
 	/// The same for the matches on paths.
 	paths_taken: Vec<(Class, u16)>,
+	/// The values that conditions of the region are written with and that it is not given.
+	missing: Vec<Class>,
 }
 
 impl Walk {
@@ -1232,7 +1249,7 @@ impl Walk {
 			let node = &nodes[id];
 			let results = match node {
 				Node::Match(region) => {
-					let (is_changed, sources) = self.branches(&region.lock(), class);
+					let (is_changed, sources) = self.branches(&mut region.lock(), class, &links);
 					if is_changed {
 						simplified.matches.push(Arc::clone(region));
 					}
@@ -1276,11 +1293,12 @@ impl Walk {
 	}
 
 	/// Whether a branch changed, and the classes that decide each output: the condition's and the
-	/// branches' results.
-	fn branches(&mut self, matcher: &Match, class: impl Fn(Link) -> Class) -> (bool, Vec<Vec<Class>>) {
+	/// branches' results. The branches are given the values of `links` that their conditions need.
+	fn branches(&mut self, matcher: &mut Match, class: impl Fn(Link) -> Class, links: &HashMap<Class, Link>) -> (bool, Vec<Vec<Class>>) {
 		let condition = class(matcher.condition);
-		let arguments: Vec<Class> = matcher.arguments.iter().map(|&argument| class(argument)).collect();
+		let mut arguments: Vec<Class> = matcher.arguments.iter().map(|&argument| class(argument)).collect();
 		let (mut changed, mut sources) = (false, alloc::vec![Vec::from([condition]); matcher.result_count().into()]);
+		let mut missing = mem::take(&mut self.missing);
 		for (value, branch) in (0..).zip(&matcher.branches) {
 			let mut branch = branch.lock();
 			if matcher.is_on_path {
@@ -1288,7 +1306,30 @@ impl Walk {
 			} else {
 				self.taken.push((condition, value.into()));
 			}
-			let (simplified, inner) = self.region(&mut branch.nodes, &arguments);
+			let inner = loop {
+				let (simplified, inner) = self.region(&mut branch.nodes, &arguments);
+				if simplified.changed {
+					identity::remove(&mut branch.nodes);
+					changed = true;
+				}
+				let mut is_given = false;
+				for class in mem::take(&mut self.missing) {
+					match links.get(&class) {
+						Some(&link) if !arguments.contains(&class) => {
+							matcher.arguments.push(link);
+							arguments.push(class);
+							is_given = true;
+						}
+						Some(_) => {}
+						None => missing.push(class),
+					}
+				}
+				if !is_given {
+					break inner;
+				}
+				branch.set_argument_count(u16::try_from(arguments.len()).unwrap());
+				changed = true;
+			};
 			if matcher.is_on_path {
 				self.paths_taken.pop();
 			} else {
@@ -1297,11 +1338,11 @@ impl Walk {
 			for (sources, inner) in sources.iter_mut().zip(inner) {
 				sources.push(inner);
 			}
-			if simplified.changed {
-				identity::remove(&mut branch.nodes);
-				changed = true;
-			}
 		}
+		for branch in &matcher.branches {
+			branch.lock().set_argument_count(u16::try_from(arguments.len()).unwrap());
+		}
+		self.missing = missing;
 		(changed, sources)
 	}
 
@@ -1320,12 +1361,22 @@ impl Walk {
 				}
 			})
 			.collect();
+		let missing = self.missing.len();
 		let (Simplified { changed, .. }, results) = self.region(&mut repeat.nodes, &arguments);
+		// A loop would have to carry them.
+		self.missing.truncate(missing);
 		if changed {
 			identity::remove(&mut repeat.nodes);
 		}
 		let sources = repeat.arguments.iter().zip(results).map(|(&argument, result)| Vec::from([class(argument), result])).collect();
 		(changed, sources)
+	}
+
+	/// Whether a region has the values that an expression is of. Those that it does not are noted.
+	fn is_available(&mut self, expression: &Expression, links: &HashMap<Class, Link>) -> bool {
+		let count = self.missing.len();
+		self.missing.extend(expression.subjects().into_iter().filter(|subject| !links.contains_key(subject)));
+		self.missing.len() == count
 	}
 
 	/// The constant or the expression to use for a value of a region, or `None` when it stays.
@@ -1341,12 +1392,12 @@ impl Walk {
 			return Some(Replacement::Path(path));
 		}
 		let expression = self.rewritten(class)?;
-		let is_available = expression.subjects().iter().all(|subject| links.contains_key(subject));
-		(is_available && !self.is_written(&expression, link, nodes, outputs)).then_some(Replacement::Expression(expression))
+		let is_new = !self.is_written(&expression, link, nodes, outputs);
+		(is_new && self.is_available(&expression, links)).then_some(Replacement::Expression(expression))
 	}
 
 	/// The condition of a match of two or of a loop's end that is on a path, as a Boolean.
-	fn choice(&self, node: &Node, outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> Option<Expression> {
+	fn choice(&mut self, node: &Node, outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> Option<Expression> {
 		let link = match node {
 			Node::Match(matcher) => {
 				let matcher = matcher.lock();
@@ -1360,7 +1411,22 @@ impl Walk {
 			return None;
 		};
 		let expression = self.expression(truth)?;
-		expression.subjects().iter().all(|subject| links.contains_key(subject)).then_some(expression)
+		self.is_available(&expression, links).then_some(expression)
+	}
+
+	/// The condition for a match of two to be on when its branches are swapped, if the one that it is on
+	/// is the negative of the two. A match on one comparison is turned by the control folder.
+	fn turned(&mut self, node: &Node, outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> Option<Expression> {
+		let Node::Match(matcher) = node else {
+			return None;
+		};
+		let link = {
+			let matcher = matcher.lock();
+			(!matcher.is_on_path && matcher.branches.len() == 2).then_some(matcher.condition)?
+		};
+		let expression = self.rewritten(outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)])?;
+		let is_turned = matches!(expression, Expression::Logic(..)) && expression.is_negative(&|class| self.classes.is_boolean(class));
+		(is_turned && self.is_available(&expression, links)).then(|| expression.complement())
 	}
 
 	/// Rewrites every use of a condition that is not a part of a greater one.
@@ -1382,6 +1448,9 @@ impl Walk {
 		}
 		let choices: Vec<(usize, Expression)> = (0..nodes.len())
 			.filter_map(|id| Some((id, self.choice(&nodes[id], outputs, links)?)))
+			.collect();
+		let turned: Vec<(usize, Expression)> = (0..nodes.len())
+			.filter_map(|id| Some((id, self.turned(&nodes[id], outputs, links)?)))
 			.collect();
 		let mut added: Vec<Node> = Vec::new();
 		let count = nodes.len();
@@ -1415,8 +1484,14 @@ impl Walk {
 				_ => unreachable!("only these have a condition"),
 			}
 		}
+		for (id, expression) in &turned {
+			let Node::Match(matcher) = &nodes[*id] else { unreachable!("only a match has branches") };
+			let mut matcher = matcher.lock();
+			matcher.condition = expression.build(&|class| links[&class], &mut add);
+			matcher.branches.swap(0, 1);
+		}
 		nodes.append(&mut added);
-		let changed = !written.is_empty() || !choices.is_empty();
+		let changed = !written.is_empty() || !choices.is_empty() || !turned.is_empty();
 		if changed {
 			remove_unused(nodes);
 		}
@@ -1451,7 +1526,7 @@ pub fn simplify(region: &mut Region) -> Simplified {
 	if !matches!(region, Region::Function(_)) {
 		return Simplified::default();
 	}
-	let mut walk = Walk { classes: Classes::default(), taken: Vec::new(), paths_taken: Vec::new() };
+	let mut walk = Walk { classes: Classes::default(), taken: Vec::new(), paths_taken: Vec::new(), missing: Vec::new() };
 	let arguments = walk.classes.arguments(u16::try_from(argument_count(region.nodes())).unwrap());
 	walk.region(region.nodes_mut(), &arguments).0
 }

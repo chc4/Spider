@@ -23,7 +23,7 @@ use ir_graph::{
 	tracer::identity_source,
 };
 
-use super::{Earlier, Moved, argument, copy_branch, index};
+use super::{Earlier, Moved, ancestors, argument, copy_branch, index};
 use crate::{
 	analysis::work::{is_test, is_value, only_tests},
 	simplify::known_bits::Simplified,
@@ -291,20 +291,6 @@ fn find(nodes: &[Node], moved: &Moved<'_>, earlier: &Earlier) -> Option<(Vec<Wor
 	let work = working.into_iter().map(|place| Work::of(place, &others, conditions)).collect::<Option<_>>()?;
 
 	Some((work, outside.nodes))
-}
-
-/// The nodes that `id` depends on, and itself.
-fn ancestors(nodes: &[Node], id: usize) -> HashSet<usize> {
-	let mut found = HashSet::new();
-	let mut work = Vec::from([id]);
-
-	while let Some(id) = work.pop() {
-		if found.insert(id) {
-			nodes[id].for_each_outer(|link| work.push(index(link.0)));
-		}
-	}
-
-	found
 }
 
 /// Moves the work of the places of `earlier` into the match `id`, which runs from them.

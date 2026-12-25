@@ -4,7 +4,7 @@
 //! and are told apart when a round hands different values on to them. Two carries that a round leaves as
 //! they are, on some of its branches, are only found equal this way.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::collections::BTreeMap;
 
 use hashbrown::HashMap;
 

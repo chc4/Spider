@@ -391,20 +391,36 @@ fn program() -> impl Strategy<Value = Term> {
 	selects(ARGUMENTS, prop_oneof![repeat(), after_loop].boxed())
 }
 
-/// The same condition written another way, as the choices say at each place.
-fn respelled(term: &Term, choices: &mut impl Iterator<Item = u8>) -> Term {
-	let not = |term: Term| Term::Compare(CompareOperator::Equal, Box::new(term), Box::new(Term::Constant(0)));
-	let (written, complement) = match term {
+/// The opposite of a condition, by the opposites of its tests.
+fn opposite(term: &Term) -> Term {
+	match term {
 		Term::Compare(operator, lhs, rhs) => {
-			let (complement, is_swapped) = match *operator {
+			let (operator, is_swapped) = match *operator {
 				CompareOperator::Equal => (CompareOperator::NotEqual, false),
 				CompareOperator::NotEqual => (CompareOperator::Equal, false),
 				CompareOperator::LessThan { is_signed } => (CompareOperator::LessThanEqual { is_signed }, true),
 				CompareOperator::LessThanEqual { is_signed } => (CompareOperator::LessThan { is_signed }, true),
 			};
-			let (left, right) = if is_swapped { (rhs, lhs) } else { (lhs, rhs) };
-			(term.clone(), Term::Compare(complement, left.clone(), right.clone()))
+			let (lhs, rhs) = if is_swapped { (rhs, lhs) } else { (lhs, rhs) };
+			Term::Compare(operator, lhs.clone(), rhs.clone())
 		}
+		Term::Binary(operator, lhs, rhs) => {
+			let (operator, lhs) = match operator {
+				BinaryOperator::And => (BinaryOperator::Or, opposite(lhs)),
+				BinaryOperator::Or => (BinaryOperator::And, opposite(lhs)),
+				_ => (*operator, lhs.as_ref().clone()),
+			};
+			Term::Binary(operator, Box::new(lhs), Box::new(opposite(rhs)))
+		}
+		other => panic!("a condition is no {other:?}"),
+	}
+}
+
+/// The same condition written another way, as the choices say at each place.
+fn respelled(term: &Term, choices: &mut impl Iterator<Item = u8>) -> Term {
+	let not = |term: Term| Term::Compare(CompareOperator::Equal, Box::new(term), Box::new(Term::Constant(0)));
+	let (written, complement) = match term {
+		Term::Compare(..) => (term.clone(), opposite(term)),
 		Term::Binary(operator, lhs, rhs) => {
 			let (lhs, rhs) = (Box::new(respelled(lhs, choices)), Box::new(respelled(rhs, choices)));
 			let is_swapped = choices.next() == Some(0);
@@ -504,6 +520,12 @@ proptest! {
 		prop_assert_eq!(optimized(&condition), optimized(&other), "{:?}", other);
 	}
 
+	#[test]
+	fn a_choice_is_that_of_the_opposite_condition_the_other_way_around(condition in condition(ARGUMENTS), first in work(ARGUMENTS), other in work(ARGUMENTS)) {
+		let choice = |condition: &Term, arms: [&Term; 2]| Term::Select(Box::new(condition.clone()), arms.map(Term::clone).to_vec());
+		prop_assert_eq!(optimized(&choice(&condition, [&first, &other])), optimized(&choice(&opposite(&condition), [&other, &first])));
+	}
+
 	/// The other form chooses a path by tests in a row, and works where they all fail, before a match on
 	/// the path. The tests are against constants, since the passes do not relate `a < b` to `b < a`.
 	#[test]
@@ -526,6 +548,51 @@ proptest! {
 		});
 		run(&jumps, usize::MAX);
 		prop_assert_eq!(term(&jumps), optimized(&whole));
+	}
+
+	/// Two ways lead to one arm, and only one of them has to test whether to work first.
+	#[test]
+	fn a_test_that_an_arm_begins_with_goes_where_it_is_open(
+		ways in prop::array::uniform3(comparison_with(ARGUMENTS, constant().boxed())), kept in 0..ARGUMENTS, first in work(ARGUMENTS), divisor in 2..9, other in work(ARGUMENTS)
+	) {
+		let [is_early, is_other, is_working] = &ways;
+		let arguments = |id: u32| (0..ARGUMENTS).map(move |port| Link(id, port));
+		let choose = |nodes: &mut Vec<Node>, arguments: Vec<Link>, condition: Link, on_false: &dyn Fn(&mut Vec<Node>, u32) -> Vec<Link>, on_true: &dyn Fn(&mut Vec<Node>, u32) -> Vec<Link>| {
+			nodes.push(Node::Match(Match::create_if(arguments, condition, on_false, on_true)));
+			u32::try_from(nodes.len() - 1).unwrap()
+		};
+		let work_or_keep = |nodes: &mut Vec<Node>, from: u32, condition: Link| {
+			Link(choose(nodes, arguments(from).collect(), condition, &|_, inner| vec![Link(inner, kept)], &|nodes, inner| vec![first.add(nodes, inner, ARGUMENTS)]), 0)
+		};
+		let program = |is_in_arm: bool| Function::create(ARGUMENTS, |nodes, outer| {
+			let decided = |nodes: &mut Vec<Node>, from: u32| if is_in_arm { Node::add_i32_into(nodes, 0) } else { Link(from, kept) };
+			let condition = is_early.add(nodes, outer, ARGUMENTS);
+			let ways = choose(nodes, arguments(outer).collect(), condition, &|nodes, from| {
+				let condition = is_other.add(nodes, from, ARGUMENTS);
+				let ways = choose(nodes, arguments(from).collect(), condition, &|nodes, from| {
+					let path = Term::Path(Some(0)).add(nodes, from, ARGUMENTS);
+					let test = is_working.add(nodes, from, ARGUMENTS);
+					vec![path, if is_in_arm { test } else { work_or_keep(nodes, from, test) }]
+				}, &|nodes, from| vec![Term::Path(Some(1)).add(nodes, from, ARGUMENTS), decided(nodes, from)]);
+				vec![Link(ways, 0), Link(ways, 1)]
+			}, &|nodes, from| vec![Term::Path(Some(0)).add(nodes, from, ARGUMENTS), decided(nodes, from)]);
+			let passed = arguments(outer).chain([Link(ways, 1)]).collect();
+			let arm = choose(nodes, passed, Link(ways, 0), &|nodes, from| {
+				let given = Link(from, ARGUMENTS);
+				let value = if is_in_arm { work_or_keep(nodes, from, given) } else { given };
+				let divisor = Node::add_i32_into(nodes, divisor);
+				vec![BinaryOperation::add_into(nodes, value, divisor, Type::I32, BinaryOperator::Divide { is_signed: false })]
+			}, &|nodes, from| vec![other.add(nodes, from, ARGUMENTS)]);
+			let Node::Match(matcher) = &nodes[usize::try_from(arm).unwrap()] else { unreachable!() };
+			matcher.lock().is_on_path = true;
+			vec![Link(arm, 0)]
+		});
+		let [in_arm, in_front] = [true, false].map(|is_in_arm| {
+			let program = program(is_in_arm);
+			run(&program, usize::MAX);
+			term(&program)
+		});
+		prop_assert_eq!(in_arm, in_front);
 	}
 
 	#[test]

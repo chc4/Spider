@@ -7,11 +7,12 @@
 //!
 //! Work is never copied, so a match stays where it is when several places take a branch that does
 //! work. It also stays when a value that it uses is made from the outputs of the earlier match. When no
-//! match can move, `place_work` moves work the other way.
+//! match can move, `first_match` moves one that a branch begins with, and `place_work` moves work the
+//! other way.
 
 use alloc::sync::{Arc, Weak};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use parking_lot::Mutex;
 use set::Set;
 
@@ -34,6 +35,7 @@ use crate::{
 	},
 };
 
+mod first_match;
 mod place_work;
 
 fn index(id: u32) -> usize {
@@ -68,6 +70,20 @@ fn depends_on(nodes: &[Node], link: Link, id: u32) -> bool {
 	}
 
 	false
+}
+
+/// The nodes that `id` depends on, and itself.
+fn ancestors(nodes: &[Node], id: usize) -> HashSet<usize> {
+	let mut found = HashSet::new();
+	let mut work = Vec::from([id]);
+
+	while let Some(id) = work.pop() {
+		if found.insert(id) {
+			nodes[id].for_each_outer(|link| work.push(index(link.0)));
+		}
+	}
+
+	found
 }
 
 /// The path or the integer that is written at `link`.
@@ -419,8 +435,14 @@ fn branch_copies_work(nodes: &[Node], arguments: &[&[Option<u32>]]) -> bool {
 	})
 }
 
-/// The match that `moved` can move into without copying work, if what the match leaves decides it.
-fn deciding(nodes: &[Node], moved: &Moved<'_>, inputs: &[Link]) -> Option<Earlier> {
+/// The match that `moved` can move into without copying work, if what the match leaves decides it and
+/// `is_case` holds for the places.
+fn deciding(
+	nodes: &[Node],
+	moved: &Moved<'_>,
+	inputs: &[Link],
+	is_case: impl Fn(&[Place]) -> bool,
+) -> Option<Earlier> {
 	let inputs: Vec<_> = inputs.iter().copied().map(Some).collect();
 
 	moved.earlier(nodes, &inputs).find(|earlier| {
@@ -432,6 +454,7 @@ fn deciding(nodes: &[Node], moved: &Moved<'_>, inputs: &[Link]) -> Option<Earlie
 
 		taken.peek().is_some()
 			&& taken.all(|taken| index(taken) < moved.matcher.branches.len())
+			&& is_case(&places)
 			&& !match_copies_work(moved.matcher, &places)
 	})
 }
@@ -483,7 +506,7 @@ pub fn run(nodes: &mut Vec<Node>) -> Simplified {
 			let mut inputs = matcher.arguments.clone();
 			let condition = Condition::of(nodes, matcher.condition, &mut inputs);
 			let moved = Moved { matcher: &matcher, condition };
-			let Some(earlier) = deciding(nodes, &moved, &inputs) else {
+			let Some(earlier) = deciding(nodes, &moved, &inputs, |_| true) else {
 				continue;
 			};
 			let sources = earlier.extend(nodes, &inputs, |_, nodes, inputs| moved.put(nodes, inputs));
@@ -496,5 +519,5 @@ pub fn run(nodes: &mut Vec<Node>) -> Simplified {
 		return Simplified { changed: true, matches: alloc::vec![earlier.matcher], repeats: Vec::new() };
 	}
 
-	move_work(nodes)
+	first_match::run(nodes).unwrap_or_else(|| move_work(nodes))
 }
