@@ -807,91 +807,122 @@ fn untie_region(nodes: &mut [Node]) -> bool {
 	!untied.is_empty()
 }
 
-/// Removes each store of the value its bytes already hold: the last definition of the bytes on
-/// the chain (walk_back) is a store of the same value (the same link, or equal constants within
-/// the store's width) or a load of those bytes whose result is the value stored. Into a branch:
-/// a store with a constant value whose walk reaches the branch's memory argument is checked
-/// against the parent's last definition at the match. With the forwarding of a var's contents
-/// through regions (forward_loads, hoist_loads_from_branches), this is the store half of
-/// promoting the var to values across the region: the stores stay (the var memory is
-/// observable by calls, yields and the script's end) but none rewrites what is there.
-#[must_use = "propagate whether this pass changed the graph"]
-pub fn eliminate_redundant_stores(nodes: &mut [Node]) -> bool {
-	let accesses = accesses_by_memory(nodes);
-	let mut redundant: Vec<(usize, u32)> = Vec::new();
-	for id in 0..nodes.len() {
-		let Some((access, Kind::Store)) = access_of(nodes, id) else { continue };
-		let Node::MemoryStore(store) = &nodes[id] else { continue };
-		let value = store.source;
-		let found = match walk_back(nodes, &accesses, &access) {
-			Walk::Found(Source::Store(previous)) => match &nodes[index(previous)] {
-				Node::MemoryStore(earlier) => same_value(nodes, earlier.source, nodes, value, access.width),
-				_ => false,
-			},
-			Walk::Found(Source::Load(load)) => identity_source(nodes, value) == Link(load, 0),
-			Walk::Boundary(_) | Walk::Output(_) | Walk::Unknown => false,
-		};
-		if found {
-			redundant.push((id, access.buffer));
-		}
+/// A region, with the region that its match is in when it is a branch.
+struct Scope<'a> {
+	nodes: &'a [Node],
+	accesses: HashMap<Link, Vec<Link>>,
+	outer: Option<(&'a Scope<'a>, &'a [Link])>,
+}
+
+/// A value to look for in memory.
+#[derive(Clone, Copy)]
+enum Wanted {
+	Constant(i64),
+	Value(Link),
+}
+
+impl<'a> Scope<'a> {
+	fn new(nodes: &'a [Node], outer: Option<(&'a Scope<'a>, &'a [Link])>) -> Self {
+		Self { nodes, accesses: accesses_by_memory(nodes), outer }
 	}
-	let mut changed = !redundant.is_empty();
-	for &(id, buffer) in &redundant {
-		nodes[id] = Node::Identity(Identity {
-			sources: iter::once(Link(buffer, 1)).collect(),
-		});
+
+	fn wanted(&self, value: Link) -> Wanted {
+		constant(self.nodes, value).map_or_else(|| Wanted::Value(identity_source(self.nodes, value)), Wanted::Constant)
 	}
-	// the stores of the branches that reach a branch's memory argument
-	for id in 0..nodes.len() {
-		let Node::Match(matcher) = &nodes[id] else { continue };
-		let matcher = Arc::clone(matcher);
-		let matcher = matcher.lock();
-		for branch in &matcher.branches {
-			let mut branch = branch.lock();
-			let inner = &mut branch.nodes;
-			let inner_accesses = accesses_by_memory(inner);
-			let mut gone: Vec<(usize, u32)> = Vec::new();
-			for sid in 0..inner.len() {
-				let Some((access, Kind::Store)) = access_of(inner, sid) else { continue };
-				let Node::MemoryStore(store) = &inner[sid] else { continue };
-				let Some(constant_value) = constant(inner, store.source) else { continue };
-				let Walk::Boundary(port) = walk_back(inner, &inner_accesses, &access) else { continue };
-				let Some(&argument) = matcher.arguments.get(usize::from(port)) else { continue };
-				let outside = Access { memory: identity_source(nodes, argument), ..access };
-				if let Walk::Found(Source::Store(previous)) = walk_back(nodes, &accesses, &outside) {
-					if let Node::MemoryStore(earlier) = &nodes[index(previous)] {
-						if constant(nodes, earlier.source).is_some_and(|c| masked(c, access.width) == masked(constant_value, access.width)) {
-							gone.push((sid, access.buffer));
-						}
-					}
+
+	/// Whether the bytes of `access` hold `value` already, by what last read or wrote them in this region
+	/// or in those around it.
+	fn holds(&self, access: &Access, value: Wanted) -> bool {
+		match walk_back(self.nodes, &self.accesses, access) {
+			Walk::Found(Source::Store(previous)) => {
+				let Node::MemoryStore(earlier) = &self.nodes[index(previous)] else { return false };
+
+				match (self.wanted(earlier.source), value) {
+					(Wanted::Constant(a), Wanted::Constant(b)) => masked(a, access.width) == masked(b, access.width),
+					(Wanted::Value(a), Wanted::Value(b)) => a == b,
+					_ => false,
 				}
 			}
-			changed |= !gone.is_empty();
-			for &(sid, buffer) in &gone {
-				inner[sid] = Node::Identity(Identity {
-					sources: iter::once(Link(buffer, 1)).collect(),
-				});
+			Walk::Found(Source::Load(load)) => matches!(value, Wanted::Value(link) if link == Link(load, 0)),
+			Walk::Boundary(port) => {
+				let Some((outer, arguments)) = self.outer else { return false };
+				let outside = |port: u16| arguments[usize::from(port)];
+				let value = match value {
+					Wanted::Constant(_) => value,
+					Wanted::Value(Link(Branch::ARGUMENTS_ID, port)) => outer.wanted(outside(port)),
+					Wanted::Value(_) => return false,
+				};
+				let memory = identity_source(outer.nodes, outside(port));
+
+				outer.holds(&Access { memory, ..*access }, value)
 			}
+			Walk::Output(_) | Walk::Unknown => false,
 		}
 	}
-	changed
+
+	/// The stores of this region that write what their bytes hold, each with its buffer read.
+	fn redundant_stores(&self) -> Vec<(usize, u32)> {
+		let is_redundant = |id: usize| {
+			let (access, Kind::Store) = access_of(self.nodes, id)? else { return None };
+			let Node::MemoryStore(store) = &self.nodes[id] else { return None };
+
+			self.holds(&access, self.wanted(store.source)).then_some((id, access.buffer))
+		};
+
+		(0..self.nodes.len()).filter_map(is_redundant).collect()
+	}
+
+	/// Removes the redundant stores of the branches in this region, and of those in them.
+	fn clear_branches(&self) -> bool {
+		let mut changed = false;
+
+		for node in self.nodes {
+			let Node::Match(matcher) = node else { continue };
+			let matcher = matcher.lock();
+
+			for branch in &matcher.branches {
+				let mut branch = branch.lock();
+				let scope = Scope::new(&branch.nodes, Some((self, &matcher.arguments)));
+
+				changed |= scope.clear_branches();
+
+				let redundant = scope.redundant_stores();
+
+				changed |= remove_stores(&mut branch.nodes, &redundant);
+			}
+		}
+
+		changed
+	}
+}
+
+/// Leaves only the buffer read of each store.
+fn remove_stores(nodes: &mut [Node], stores: &[(usize, u32)]) -> bool {
+	for &(id, buffer) in stores {
+		nodes[id] = Node::Identity(Identity {
+			sources: iter::once(Link(buffer, MutableGet::STATE_PORT)).collect(),
+		});
+	}
+
+	!stores.is_empty()
+}
+
+/// Removes each store of the value that its bytes already hold, in this region and the branches of its
+/// matches. With the forwarding of a var's contents through regions (`forward_loads`,
+/// `hoist_loads_from_branches`), this is the store half of promoting the var to values: the other stores
+/// stay, since calls, yields and the end of the script can observe the memory.
+#[must_use = "propagate whether this pass changed the graph"]
+pub fn eliminate_redundant_stores(nodes: &mut [Node]) -> bool {
+	let scope = Scope::new(nodes, None);
+	let changed = scope.clear_branches();
+	let redundant = scope.redundant_stores();
+
+	remove_stores(nodes, &redundant) || changed
 }
 
 /// The low `width` bytes of a constant (what a store of it leaves in memory).
 fn masked(value: i64, width: i64) -> i64 {
 	if width >= 8 { value } else { value & ((1_i64 << (8 * width)) - 1) }
-}
-
-/// Whether two stored values put the same bytes in memory: one value, or equal constants within
-/// the store's width.
-fn same_value(a_nodes: &[Node], a: Link, b_nodes: &[Node], b: Link, width: i64) -> bool {
-	if identity_source(a_nodes, a) == identity_source(b_nodes, b) {
-		return true;
-	}
-	match (constant(a_nodes, a), constant(b_nodes, b)) {
-		(Some(x), Some(y)) => masked(x, width) == masked(y, width),
-		_ => false,
-	}
 }
 
 /// The nodes of a region reachable from its results node and its exports.
