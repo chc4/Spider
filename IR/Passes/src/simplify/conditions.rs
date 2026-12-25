@@ -1407,6 +1407,9 @@ impl Walk {
 			_ => return None,
 		};
 		let class = outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
+		if let (Definition::Path(Some(path)), Node::RepeatResults(_)) = (&self.classes.get(class).definition, node) {
+			return Some(Expression::Constant(*path != 0));
+		}
 		let &Truth::Is(truth) = self.classes.truths.get(&class)? else {
 			return None;
 		};

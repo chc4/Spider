@@ -712,6 +712,16 @@ proptest! {
 		}
 	}
 
+	/// A loop on 1 never ends, so the two are compared and not run.
+	#[test]
+	fn a_loop_on_one_path_is_on_the_number(repeat in repeat(), goes_on in 0..2_u16) {
+		let on = |chosen: Term| {
+			let Term::Loop { initial, results, port, .. } = repeat.clone() else { unreachable!() };
+			Term::Loop { initial, results, condition: Box::new(chosen), port }
+		};
+		prop_assert_eq!(optimized(&on(Term::Path(Some(goes_on)))), optimized(&on(Term::Constant(goes_on.into()))));
+	}
+
 	#[test]
 	fn what_a_loop_starts_with_and_never_reads_is_nothing(value in work(ARGUMENTS), first in constant(), other in constant()) {
 		let starting_with = |initial| {
