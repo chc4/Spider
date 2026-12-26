@@ -99,7 +99,7 @@ struct Origin {
 	place: Place,
 	/// The operations on the longest path to it, which grows along the chain of effects.
 	depth: u32,
-	/// Which output of a call or argument of a function it is. It comes before the fingerprint, which
+	/// Which output of a call or argument of a function it is, or is computed from. It comes before the fingerprint, which
 	/// anything earlier in the program changes. An output of a loop or a match has none, because its
 	/// port changes when an unused one is removed.
 	port: u16,
@@ -293,6 +293,10 @@ impl Classes {
 		(0..node.result_count()).map(|port| self.of(&operation, port)).collect()
 	}
 
+	fn of_expression(&mut self, expression: &Expression) -> Class {
+		expression.build(&|class| Link(class, 0), &mut |node| Link(self.of(&node, 0), 0)).0
+	}
+
 	/// The class of an output of an operation whose operands are classes.
 	fn of(&mut self, operation: &Node, port: u16) -> Class {
 		let signature = (Signature::of(operation).expect("the operation determines its value"), port);
@@ -323,6 +327,9 @@ impl Classes {
 			link.0 = self.get(link.0).origin.fingerprint;
 		});
 		let fingerprint = digest((Signature::of(&by_fingerprint).expect("the operation determines its value"), port));
+		// What is computed from an output of a call comes where that output does.
+		let of_deepest = operands.iter().map(|&operand| self.get(operand).origin).max_by_key(|origin| origin.depth);
+		let port = if port == 0 { of_deepest.map_or(0, |origin| origin.port) } else { port };
 		let origin = Origin { place: Place::Other, depth: self.depth_over(&operands), port, fingerprint };
 		let class = self.add(origin, definition, bits);
 		self.by_signature.insert(signature, class);
@@ -1202,8 +1209,7 @@ impl Walk {
 		let class = |link: Link| outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
 		match (expression, &nodes[usize::try_from(link.0).unwrap()]) {
 			(_, Node::BranchArguments(_) | Node::RepeatArguments(_) | Node::FunctionArguments(_)) => {
-				let mut add = |node: Node| Link(self.classes.of(&node, 0), 0);
-				expression.build(&|class| Link(class, 0), &mut add).0 == class(link)
+				self.classes.of_expression(expression) == class(link)
 			}
 			(&Expression::Value(value), _) => value == class(link),
 			(&Expression::Test { operator, class: tested, constant, is_left }, Node::IntegerCompareOperation(compare)) => {
@@ -1285,7 +1291,7 @@ impl Walk {
 					results
 				}
 				Node::Repeat(region) => {
-					let (is_changed, sources) = self.body(region, class);
+					let (is_changed, sources, condition) = self.body(region, class);
 					if is_changed {
 						simplified.repeats.push(Arc::clone(region));
 					}
@@ -1293,7 +1299,7 @@ impl Walk {
 					// The last round gives the output, whatever the loop began with.
 					for (result, sources) in results.iter_mut().zip(&sources) {
 						let given = sources[1];
-						let truth = self.classes.truth(given);
+						let truth = self.truth_after(given, condition);
 						*result = self.classes.decided(*result, truth, self.classes.is_boolean(given), &links);
 					}
 					results
@@ -1369,9 +1375,25 @@ impl Walk {
 		(changed, sources)
 	}
 
-	/// Whether the body changed, and the classes that decide each output: the initial value and the
-	/// body's result. An argument that every round passes on is the value the loop is given.
-	fn body(&mut self, region: &Mutex<Repeat>, class: impl Fn(Link) -> Class) -> (bool, Vec<Vec<Class>>) {
+	/// What a value of the last round of a loop is as a Boolean. The condition to go on did not hold in it.
+	fn truth_after(&mut self, value: Class, condition: Class) -> Option<Truth> {
+		if value == condition {
+			return Some(Truth::Is(self.classes.of(&Node::I32(0), 0)));
+		}
+		let truth = self.classes.truth(value)?;
+		let (Truth::Is(value), Some(Truth::Is(condition))) = (truth, self.classes.truth(condition)) else {
+			return Some(truth);
+		};
+		self.taken.push((condition, 0));
+		let expression = self.expression(value);
+		self.taken.pop();
+		Some(expression.map_or(truth, |expression| Truth::Is(self.classes.of_expression(&expression))))
+	}
+
+
+	/// Whether the body changed, the classes that decide each output, which are the initial value and the
+	/// body's result, and the class of the condition to go on. An argument that every round passes on is the value the loop is given.
+	fn body(&mut self, region: &Mutex<Repeat>, class: impl Fn(Link) -> Class) -> (bool, Vec<Vec<Class>>, Class) {
 		let mut repeat = region.lock();
 		let arguments: Vec<Class> = (0..)
 			.zip(&repeat.arguments)
@@ -1385,14 +1407,15 @@ impl Walk {
 			})
 			.collect();
 		let missing = self.missing.len();
-		let (Simplified { changed, .. }, results) = self.region(&mut repeat.nodes, &arguments);
+		let (Simplified { changed, .. }, mut results) = self.region(&mut repeat.nodes, &arguments);
+		let condition = results.pop().expect("a loop has a condition");
 		// A loop would have to carry them.
 		self.missing.truncate(missing);
 		if changed {
 			identity::remove(&mut repeat.nodes);
 		}
 		let sources = repeat.arguments.iter().zip(results).map(|(&argument, result)| Vec::from([class(argument), result])).collect();
-		(changed, sources)
+		(changed, sources, condition)
 	}
 
 	/// Whether a region has the values that an expression is of. Those that it does not are noted.
@@ -1405,8 +1428,13 @@ impl Walk {
 	/// The constant or the expression to use for a value of a region, or `None` when it stays.
 	fn replacement(&mut self, link: Link, nodes: &[Node], outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> Option<Replacement> {
 		let class = outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
-		if matches!(self.classes.get(class).definition, Definition::Constant(_) | Definition::Path(_)) {
-			return None;
+		match self.classes.get(class).definition {
+			Definition::Constant(value) => {
+				let is_output = matches!(nodes[usize::try_from(link.0).unwrap()], Node::Match(_) | Node::Repeat(_));
+				return is_output.then_some(Replacement::Constant(value));
+			}
+			Definition::Path(_) => return None,
+			_ => {}
 		}
 		if let Some(&(_, value)) = self.taken.iter().find(|&&(condition, _)| condition == class) {
 			return Some(Replacement::Constant(value));
@@ -1539,8 +1567,8 @@ fn remove_unused(nodes: &mut [Node]) {
 
 /// What to use in place of a value.
 enum Replacement {
-	/// The arm that a match around the region took.
 	Constant(u32),
+	/// The arm that a match around the region took.
 	Path(u16),
 	Expression(Expression),
 }

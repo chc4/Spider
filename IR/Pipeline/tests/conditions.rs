@@ -847,16 +847,19 @@ proptest! {
 		}
 	}
 
-	/// The loop never changes what the test is of, so the match after it is on what the loop gives, or
-	/// on the test again.
+	/// The loop never changes what `test` is of, so the match after it is on what the loop gives, or on the
+	/// test again. The loop gives whether that holds or the round goes on, which the last one does not.
 	#[test]
 	fn a_decision_of_what_a_loop_is_given_is_that_of_its_tests(
-		start in constant(), next in work(ARGUMENTS + 2), test in condition(ARGUMENTS), arms in prop::array::uniform2(work(ARGUMENTS + 2)),
-		is_on_path in any::<bool>(), rounds in 1..=ROUNDS_OF_LOOP
+		start in constant(), next in work(ARGUMENTS + 2), test in condition(ARGUMENTS), other in condition(ARGUMENTS + 1),
+		arms in prop::array::uniform2(work(ARGUMENTS + 2)), is_on_path in any::<bool>(), rounds in 1..=ROUNDS_OF_LOOP
 	) {
 		let count = ARGUMENTS + 2;
 		let choice = |choice: u16| if is_on_path { Term::Path(Some(choice)) } else { Term::Constant(choice.into()) };
-		let decision = Term::Select(Box::new(test), vec![choice(0), choice(1)]);
+		let choose = |test: Term| Term::Select(Box::new(test), vec![choice(0), choice(1)]);
+		let goes_on = before_round(rounds, Term::Constant(1));
+		let part = Term::Binary(BinaryOperator::And, Box::new(goes_on.clone()), Box::new(other));
+		let decision = choose(Term::Binary(BinaryOperator::Or, Box::new(test.clone()), Box::new(part)));
 		let build = |is_given: bool| Function::create(ARGUMENTS, |nodes, passed| {
 			let mut initial: Vec<Link> = first_round(start.clone()).map(|term| term.add(nodes, passed, ARGUMENTS)).collect();
 			if is_given {
@@ -867,9 +870,9 @@ proptest! {
 				if is_given {
 					results.push(decision.add(nodes, carried, count));
 				}
-				(results, before_round(rounds, Term::Constant(1)).add(nodes, carried, count))
+				(results, goes_on.add(nodes, carried, count))
 			});
-			let after = if is_given { Link(id, count) } else { decision.add(nodes, passed, ARGUMENTS) };
+			let after = if is_given { Link(id, count) } else { choose(test.clone()).add(nodes, passed, ARGUMENTS) };
 			let matcher = Match::create((0..count).map(|port| Link(id, port)).collect(), after, |parent, count| {
 				let arm = |arm: &Term| Branch::create(parent.clone(), count, |nodes, arguments| vec![arm.add(nodes, arguments, count)]);
 				arms.iter().map(arm).collect()
