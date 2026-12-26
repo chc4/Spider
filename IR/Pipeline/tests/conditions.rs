@@ -784,6 +784,55 @@ proptest! {
 		prop_assert_eq!(after, term(&one));
 	}
 
+	/// The work goes on in one branch of the first test, which also makes the second one of a value from
+	/// outside. The match after it is on a path from there, or on the tests again.
+	#[test]
+	fn a_decision_made_beside_work_is_that_of_its_tests(
+		tests in prop::array::uniform2(condition(ARGUMENTS)), first in work(ARGUMENTS), arms in prop::array::uniform2(work(ARGUMENTS + 1)),
+		is_on_path in any::<bool>()
+	) {
+		let [test, other] = tests;
+		let build = |is_beside: bool| Function::create(ARGUMENTS, |nodes, passed| {
+			let choice = |choice: u16| if is_on_path { Term::Path(Some(choice)) } else { Term::Constant(choice.into()) };
+			let choose = |test: &Term, on_false: Term, on_true: Term| Term::Select(Box::new(test.clone()), vec![on_false, on_true]);
+			let arguments: Vec<Link> = (0..ARGUMENTS).map(|port| Link(passed, port)).collect();
+			let condition = test.add(nodes, passed, ARGUMENTS);
+			let id = Match::add_if_into(
+				nodes,
+				arguments.clone(),
+				condition,
+				|nodes, arguments| {
+					let decision = choose(&other, choice(0), choice(1)).add(nodes, arguments, ARGUMENTS);
+					vec![first.add(nodes, arguments, ARGUMENTS), decision]
+				},
+				|nodes, arguments| vec![Link(arguments, 0), choice(1).add(nodes, arguments, ARGUMENTS)],
+			);
+			let after = if is_beside {
+				Link(id, 1)
+			} else {
+				choose(&test, choose(&other, choice(0), choice(1)), choice(1)).add(nodes, passed, ARGUMENTS)
+			};
+			let given: Vec<Link> = arguments.into_iter().chain([Link(id, 0)]).collect();
+			let matcher = Match::create(given, after, |parent, count| {
+				let arm = |arm: &Term| Branch::create(parent.clone(), count, |nodes, arguments| vec![arm.add(nodes, arguments, count)]);
+				arms.iter().map(arm).collect()
+			});
+			matcher.lock().is_on_path = is_on_path;
+			nodes.push(Node::Match(matcher));
+			vec![Link(u32::try_from(nodes.len()).unwrap() - 1, 0)]
+		});
+		let before = term(&build(true));
+		let [beside, outside] = [true, false].map(|is_beside| {
+			let function = build(is_beside);
+			run(&function, usize::MAX);
+			term(&function)
+		});
+		for arguments in inputs() {
+			prop_assert_eq!(before.eval(&arguments), beside.eval(&arguments), "{:?} of {:?}", arguments, beside);
+		}
+		prop_assert_eq!(beside, outside);
+	}
+
 	#[test]
 	fn a_loop_with_several_ways_out_returns_what_it_did(repeat in several_ways_out(), limit in any::<prop::sample::Index>()) {
 		let before = term(&repeat.build());
@@ -796,6 +845,49 @@ proptest! {
 				prop_assert_eq!(before.eval(&arguments), after.eval(&arguments), "{:?} of {:?}", arguments, after);
 			}
 		}
+	}
+
+	/// The loop never changes what the test is of, so the match after it is on what the loop gives, or
+	/// on the test again.
+	#[test]
+	fn a_decision_of_what_a_loop_is_given_is_that_of_its_tests(
+		start in constant(), next in work(ARGUMENTS + 2), test in condition(ARGUMENTS), arms in prop::array::uniform2(work(ARGUMENTS + 2)),
+		is_on_path in any::<bool>(), rounds in 1..=ROUNDS_OF_LOOP
+	) {
+		let count = ARGUMENTS + 2;
+		let choice = |choice: u16| if is_on_path { Term::Path(Some(choice)) } else { Term::Constant(choice.into()) };
+		let decision = Term::Select(Box::new(test), vec![choice(0), choice(1)]);
+		let build = |is_given: bool| Function::create(ARGUMENTS, |nodes, passed| {
+			let mut initial: Vec<Link> = first_round(start.clone()).map(|term| term.add(nodes, passed, ARGUMENTS)).collect();
+			if is_given {
+				initial.push(choice(0).add(nodes, passed, ARGUMENTS));
+			}
+			let id = Repeat::add_into(nodes, initial, |nodes, carried| {
+				let mut results: Vec<Link> = round(next.clone()).map(|result| result.add(nodes, carried, count)).collect();
+				if is_given {
+					results.push(decision.add(nodes, carried, count));
+				}
+				(results, before_round(rounds, Term::Constant(1)).add(nodes, carried, count))
+			});
+			let after = if is_given { Link(id, count) } else { decision.add(nodes, passed, ARGUMENTS) };
+			let matcher = Match::create((0..count).map(|port| Link(id, port)).collect(), after, |parent, count| {
+				let arm = |arm: &Term| Branch::create(parent.clone(), count, |nodes, arguments| vec![arm.add(nodes, arguments, count)]);
+				arms.iter().map(arm).collect()
+			});
+			matcher.lock().is_on_path = is_on_path;
+			nodes.push(Node::Match(matcher));
+			vec![Link(u32::try_from(nodes.len()).unwrap() - 1, 0)]
+		});
+		let before = term(&build(true));
+		let [given, outside] = [true, false].map(|is_given| {
+			let function = build(is_given);
+			run(&function, usize::MAX);
+			term(&function)
+		});
+		for arguments in inputs() {
+			prop_assert_eq!(before.eval(&arguments), given.eval(&arguments), "{:?} of {:?}", arguments, given);
+		}
+		prop_assert_eq!(given, outside);
 	}
 
 	#[test]

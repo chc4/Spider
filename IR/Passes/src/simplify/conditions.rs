@@ -47,10 +47,7 @@ use super::{
 	memory_chain::live_nodes,
 };
 use crate::{
-	analysis::{
-		interpret::{argument_count, order},
-		work::is_choice,
-	},
+	analysis::interpret::{argument_count, order},
 	normalize::identity,
 };
 
@@ -135,7 +132,7 @@ struct Value {
 struct Classes {
 	values: Vec<Value>,
 	by_signature: HashMap<(Signature, u16), Class>,
-	/// The outputs of matches that are path 0 or path 1.
+	/// The outputs of matches and loops that are path 0 or path 1.
 	truths: HashMap<Class, Truth>,
 }
 
@@ -211,17 +208,11 @@ impl Classes {
 	}
 
 	/// What an output of a match is as a Boolean, if its condition is one and both branches give one.
-	///
-	/// When a branch also does work, the match stays for that, and testing its condition again would
-	/// only keep what it tested alive across the work.
-	fn chosen_truth(&mut self, matcher: &Match, sources: &[Class]) -> Option<Truth> {
+	fn chosen_truth(&mut self, sources: &[Class]) -> Option<Truth> {
 		let &[condition, on_false, on_true] = sources else {
 			return None;
 		};
 		let (on_false, on_true) = (self.truth(on_false)?, self.truth(on_true)?);
-		if !is_choice(matcher) {
-			return None;
-		}
 		let (on_false, on_true) = match (on_false, on_true) {
 			(Truth::Any, truth) | (truth, Truth::Any) => return Some(truth),
 			(Truth::Is(on_false), Truth::Is(on_true)) => (on_false, on_true),
@@ -236,6 +227,27 @@ impl Classes {
 			self.logic(BinaryOperator::And, otherwise, on_false),
 		);
 		Some(Truth::Is(self.logic(BinaryOperator::Or, lhs, rhs)))
+	}
+
+	/// The class of an output of a match or a loop that is `truth` as a Boolean. An integer that is only
+	/// ever a 0/1 value is that condition, and a path has it as its truth.
+	///
+	/// The regions of the node can test what only they have, such as what their work gives. The output is
+	/// then a decision of its own.
+	fn decided(&mut self, output: Class, truth: Option<Truth>, is_boolean: bool, links: &HashMap<Class, Link>) -> Class {
+		let Some(truth) = truth else {
+			return output;
+		};
+		if let Truth::Is(condition) = truth {
+			if Subjects::of(self, condition).classes().any(|class| !links.contains_key(&class)) {
+				return output;
+			}
+			if is_boolean {
+				return condition;
+			}
+		}
+		self.truths.insert(output, truth);
+		output
 	}
 
 	/// The classes of the outputs of a match or a loop, given the classes that decide each one.
@@ -514,6 +526,18 @@ struct Subjects {
 }
 
 impl Subjects {
+	/// What a condition tests.
+	fn of(classes: &Classes, condition: Class) -> Self {
+		let mut subjects = Self::default();
+		subjects.collect(classes, condition);
+		subjects
+	}
+
+	/// The values that are tested.
+	fn classes(&self) -> impl Iterator<Item = Class> {
+		self.values.keys().map(|subject| subject.class).chain(self.comparisons.iter().flat_map(|&(_, lhs, rhs)| [lhs, rhs]))
+	}
+
 	fn bound(&mut self, classes: &Classes, class: Class, ranges: &[Range<u64>]) {
 		let end = u64::from(classes.get(class).bits.must0) + 1;
 		let bounds = self.values.entry(classes.subject(class)).or_default();
@@ -1199,8 +1223,7 @@ impl Walk {
 	}
 
 	fn expression(&self, class: Class) -> Option<Expression> {
-		let mut subjects = Subjects::default();
-		subjects.collect(&self.classes, class);
+		let mut subjects = Subjects::of(&self.classes, class);
 		let own: Vec<Subject> = subjects.values.keys().copied().collect();
 		let own_comparisons = subjects.comparisons.clone();
 		let mut around = self.taken.clone();
@@ -1255,16 +1278,9 @@ impl Walk {
 					}
 					let mut results = self.classes.region_outputs(node, &sources, class);
 					for (result, sources) in results.iter_mut().zip(&sources) {
-						match self.classes.chosen_truth(&region.lock(), sources) {
-							// An integer that every branch gives as a 0/1 value is that condition.
-							Some(Truth::Is(truth)) if sources[1..].iter().all(|&source| self.classes.is_boolean(source)) => {
-								*result = truth;
-							}
-							Some(truth) => {
-								self.classes.truths.insert(*result, truth);
-							}
-							None => {}
-						}
+						let is_boolean = sources[1..].iter().all(|&source| self.classes.is_boolean(source));
+						let truth = self.classes.chosen_truth(sources);
+						*result = self.classes.decided(*result, truth, is_boolean, &links);
 					}
 					results
 				}
@@ -1273,7 +1289,14 @@ impl Walk {
 					if is_changed {
 						simplified.repeats.push(Arc::clone(region));
 					}
-					self.classes.region_outputs(node, &sources, class)
+					let mut results = self.classes.region_outputs(node, &sources, class);
+					// The last round gives the output, whatever the loop began with.
+					for (result, sources) in results.iter_mut().zip(&sources) {
+						let given = sources[1];
+						let truth = self.classes.truth(given);
+						*result = self.classes.decided(*result, truth, self.classes.is_boolean(given), &links);
+					}
+					results
 				}
 				Node::FunctionResults(_) | Node::BranchResults(_) | Node::RepeatResults(_) => {
 					node.for_each_outer(|link| results_of_region.push(class(link)));
