@@ -434,12 +434,12 @@ define_optimizations!(
 	),
 	(
 		[],
-		forward_loads_out_of_matches,
-		ForwardLoadsOutOfMatches,
-		"forward-loads-out-of-matches",
+		forward_loads_out_of_regions,
+		ForwardLoadsOutOfRegions,
+		"forward-loads-out-of-regions",
 		Two,
 		MemoryForwarding,
-		"Forward a load after a match from what each path through the match left in the same bytes."
+		"Forward a load after a match or a loop from what each path through it left in the same bytes."
 	),
 	(
 		[],

@@ -159,10 +159,10 @@ impl Optimizer {
 			memory_chain::forward_loads(region.nodes_mut())
 		});
 		pass!(optimizations.hoist_loads_from_branches, "hoist-loads-from-branches", |_, region| {
-			memory_chain::hoist_loads_from_branches(region.nodes_mut())
+			nested(memory_chain::hoist_loads_from_branches(region.nodes_mut()))
 		});
-		pass!(optimizations.forward_loads_out_of_matches, "forward-loads-out-of-matches", |_, region| {
-			nested(memory_chain::forward_loads_out_of_matches(region.nodes_mut()))
+		pass!(optimizations.forward_loads_out_of_regions, "forward-loads-out-of-regions", |_, region| {
+			nested(memory_chain::forward_loads_out_of_regions(region.nodes_mut()))
 		});
 		pass!(optimizations.canonicalize_conditions, "conditions", |_, region| {
 			nested(conditions::simplify(region))

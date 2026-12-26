@@ -1,4 +1,5 @@
-//! Load forwarding (from stores and earlier loads, within a region and into and out of match branches)
+//! Load forwarding (from stores and earlier loads, within a region, into and out of match branches, and
+//! out of loops)
 //! and dead-store elimination along a memory's fence chain.
 //!
 //! The WebAssembly lifter emits every access as
@@ -34,8 +35,8 @@ use core::{iter, mem};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 use ir_graph::{
-	Link, Node,
-	region::{Branch, Match},
+	Link, Node, Region,
+	region::{Branch, Match, Repeat},
 	operation::{
 		Extract, Fence, Identity, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType,
 		integer::{BinaryOperation, BinaryOperator, Type},
@@ -44,6 +45,7 @@ use ir_graph::{
 };
 
 use super::known_bits::Simplified;
+use crate::normalize::TopologicalCompactor;
 
 const WALK_LIMIT: usize = 4096;
 
@@ -174,13 +176,13 @@ const fn access_reference(node: &Node) -> Option<(Link, u16)> {
 	None
 }
 
-/// Every load/store node's state link, grouped by the memory value it accesses. Accesses the
+/// Every live load/store node's state link, grouped by the memory value it accesses. Accesses the
 /// passes cannot resolve (non-constant offset, other widths) are recorded too, so they still
 /// block the walks.
 fn accesses_by_memory(nodes: &[Node]) -> HashMap<Link, Vec<Link>> {
 	let mut map: HashMap<Link, Vec<Link>> = HashMap::new();
-	for (id, node) in nodes.iter().enumerate() {
-		let Some((reference, state_port)) = access_reference(node) else {
+	for ((id, node), is_live) in nodes.iter().enumerate().zip(live_nodes(nodes)) {
+		let Some((reference, state_port)) = access_reference(node).filter(|_| is_live) else {
 			continue;
 		};
 		let Some((memory, _, _)) = buffer_source(nodes, reference) else {
@@ -191,6 +193,16 @@ fn accesses_by_memory(nodes: &[Node]) -> HashMap<Link, Vec<Link>> {
 			.push(Link(u32::try_from(id).unwrap(), state_port));
 	}
 	map
+}
+
+/// The stores among them. A load that nothing orders leaves the bytes as they are.
+fn stores_by_memory(nodes: &[Node]) -> HashMap<Link, Vec<Link>> {
+	let mut accesses = accesses_by_memory(nodes);
+	accesses.retain(|_, states| {
+		states.retain(|state| matches!(nodes[index(state.0)], Node::MemoryStore(_)));
+		!states.is_empty()
+	});
+	accesses
 }
 
 /// What one fence sibling means for `target` on memory value `memory`.
@@ -266,20 +278,20 @@ enum Walk {
 	Found(Source),
 	/// The chain reached this region's argument port with nothing that touched the bytes.
 	Boundary(u16),
-	/// The chain reached this output of a match with nothing that touched the bytes.
+	/// The chain reached this output of a match or a loop with nothing that touched the bytes.
 	Output(Link),
 	/// Something the walk does not understand.
 	Unknown,
 }
 
-fn walk_back(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access) -> Walk {
+fn walk_back(nodes: &[Node], stores: &HashMap<Link, Vec<Link>>, access: &Access) -> Walk {
 	// `current` is the memory value the access reads: a fence output port
 	let mut current = access.memory;
 	for _ in 0..WALK_LIMIT {
-		if current.0 == Branch::ARGUMENTS_ID && matches!(node_at(nodes, current), Node::BranchArguments(_)) {
+		if current.0 == Branch::ARGUMENTS_ID && matches!(node_at(nodes, current), Node::BranchArguments(_) | Node::RepeatArguments(_)) {
 			return Walk::Boundary(current.1);
 		}
-		if matches!(node_at(nodes, current), Node::Match(_)) {
+		if matches!(node_at(nodes, current), Node::Match(_) | Node::Repeat(_)) {
 			return Walk::Output(current);
 		}
 		let Some(sources) = fence_sources(nodes, current) else {
@@ -287,7 +299,7 @@ fn walk_back(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Acces
 		};
 		let port = usize::from(current.1);
 		let previous = identity_source(nodes, sources[port]);
-		if !all_ordered_by(nodes, accesses, previous, &sources) {
+		if !all_ordered_by(nodes, stores, previous, &sources) {
 			return Walk::Unknown;
 		}
 		let mut found = None;
@@ -342,13 +354,13 @@ fn forwarded(value: Link, buffer: u32) -> Node {
 /// Panics if a node index does not fit in `u32`, which the graph never produces.
 #[must_use = "propagate whether this pass changed the graph"]
 pub fn forward_loads(nodes: &mut Vec<Node>) -> bool {
-	let accesses = accesses_by_memory(nodes);
+	let stores = stores_by_memory(nodes);
 	let mut changed = false;
 	for id in 0..nodes.len() {
 		let Some((access, Kind::Load(mask))) = access_of(nodes, id) else {
 			continue;
 		};
-		let Walk::Found(source) = walk_back(nodes, &accesses, &access) else {
+		let Walk::Found(source) = walk_back(nodes, &stores, &access) else {
 			continue;
 		};
 		let Some(value) = materialize(nodes, &source, mask) else {
@@ -360,7 +372,7 @@ pub fn forward_loads(nodes: &mut Vec<Node>) -> bool {
 	changed
 }
 
-/// Where the bytes at the end of a chain were last defined, through the matches on the way.
+/// Where the bytes at the end of a chain were last defined, through the matches and loops on the way.
 enum Origin {
 	/// In this region.
 	Here(Source),
@@ -374,9 +386,25 @@ enum Origin {
 		/// The origin in this region of each argument that a branch's origin is.
 		arguments: BTreeMap<u16, Origin>,
 	},
+	/// In a loop, or before it.
+	Loop {
+		id: u32,
+		/// The origin in a round. The last round leaves the bytes.
+		round: Box<Origin>,
+		/// The argument that is the memory and the origin before the loop, when a round may leave the
+		/// bytes as they were.
+		before: Option<(u16, Box<Origin>)>,
+	},
 }
 
 impl Origin {
+	/// Whether the bytes are defined in this region on every path.
+	fn is_of_region(&self) -> bool {
+		let mut ports = BTreeSet::new();
+		self.add_arguments(&mut ports);
+		ports.is_empty()
+	}
+
 	/// Adds the arguments of this region that the bytes may come in at.
 	fn add_arguments(&self, ports: &mut BTreeSet<u16>) {
 		match self {
@@ -385,35 +413,36 @@ impl Origin {
 				ports.insert(*port);
 			}
 			Self::Match { arguments, .. } => arguments.values().for_each(|origin| origin.add_arguments(ports)),
+			Self::Loop { before, .. } => before.iter().for_each(|(_, origin)| origin.add_arguments(ports)),
 		}
 	}
 }
 
 /// The origin of the bytes of `access`, when every path to it has one.
-fn origin(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access) -> Option<Origin> {
-	match walk_back(nodes, accesses, access) {
+fn origin(nodes: &[Node], stores: &HashMap<Link, Vec<Link>>, access: &Access) -> Option<Origin> {
+	match walk_back(nodes, stores, access) {
 		Walk::Found(source) => Some(Origin::Here(source)),
 		Walk::Boundary(port) => Some(Origin::Argument(port)),
-		Walk::Output(output) => stacker::maybe_grow(0x1_0000, 0x10_0000, || origin_in_match(nodes, accesses, access, output)),
+		Walk::Output(output) => stacker::maybe_grow(0x1_0000, 0x10_0000, || match node_at(nodes, output) {
+			Node::Match(matcher) => origin_in_match(nodes, stores, access, &matcher.lock(), output),
+			Node::Repeat(repeat) => origin_in_loop(nodes, stores, access, &repeat.lock(), output),
+			_ => None,
+		}),
 		Walk::Unknown => None,
 	}
 }
 
 /// The origin of the bytes of `access` in the memory that a region hands on as `memory`.
-fn handed_on(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access, memory: Link) -> Option<Origin> {
+fn handed_on(nodes: &[Node], stores: &HashMap<Link, Vec<Link>>, access: &Access, memory: Link) -> Option<Origin> {
 	let memory = identity_source(nodes, memory);
-	// nothing orders an access to the memory value itself before what takes it
-	if accesses.contains_key(&memory) {
+	// nothing orders a store to the memory value itself before what takes it
+	if stores.contains_key(&memory) {
 		return None;
 	}
-	origin(nodes, accesses, &Access { memory, ..*access })
+	origin(nodes, stores, &Access { memory, ..*access })
 }
 
-fn origin_in_match(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: &Access, output: Link) -> Option<Origin> {
-	let Node::Match(matcher) = node_at(nodes, output) else {
-		return None;
-	};
-	let matcher = matcher.lock();
+fn origin_in_match(nodes: &[Node], stores: &HashMap<Link, Vec<Link>>, access: &Access, matcher: &Match, output: Link) -> Option<Origin> {
 	let mut ports = BTreeSet::new();
 	let branches = matcher
 		.branches
@@ -421,16 +450,41 @@ fn origin_in_match(nodes: &[Node], accesses: &HashMap<Link, Vec<Link>>, access: 
 		.map(|branch| {
 			let branch = branch.lock();
 			let memory = branch.results().sources[usize::from(output.1)];
-			let origin = handed_on(&branch.nodes, &accesses_by_memory(&branch.nodes), access, memory)?;
+			let origin = handed_on(&branch.nodes, &stores_by_memory(&branch.nodes), access, memory)?;
 			origin.add_arguments(&mut ports);
 			Some(origin)
 		})
 		.collect::<Option<Vec<_>>>()?;
 	let arguments = ports
 		.into_iter()
-		.map(|port| Some((port, handed_on(nodes, accesses, access, matcher.arguments[usize::from(port)])?)))
+		.map(|port| Some((port, handed_on(nodes, stores, access, matcher.arguments[usize::from(port)])?)))
 		.collect::<Option<BTreeMap<_, _>>>()?;
+	// The branches all leave the bytes as they were.
+	if let [Origin::Argument(port), others @ ..] = &branches[..]
+		&& others.iter().all(|other| matches!(other, Origin::Argument(other) if other == port))
+	{
+		return arguments.into_values().next();
+	}
 	Some(Origin::Match { id: output.0, branches, arguments })
+}
+
+fn origin_in_loop(nodes: &[Node], stores: &HashMap<Link, Vec<Link>>, access: &Access, repeat: &Repeat, output: Link) -> Option<Origin> {
+	let memory = repeat.results().sources[usize::from(output.1)];
+	let round = handed_on(&repeat.nodes, &stores_by_memory(&repeat.nodes), access, memory)?;
+	let mut ports = BTreeSet::new();
+	round.add_arguments(&mut ports);
+	let Some(port) = ports.pop_first() else {
+		return Some(Origin::Loop { id: output.0, round: Box::new(round), before: None });
+	};
+	// What another argument holds is not what the round before left in this one.
+	if port != output.1 || !ports.is_empty() {
+		return None;
+	}
+	let before = handed_on(nodes, stores, access, repeat.arguments[usize::from(port)])?;
+	if matches!(round, Origin::Argument(_)) {
+		return Some(before);
+	}
+	Some(Origin::Loop { id: output.0, round: Box::new(round), before: Some((port, Box::new(before))) })
 }
 
 /// A value that holds the bytes, and whether a load of them would clear bits of it.
@@ -441,7 +495,7 @@ struct Held {
 }
 
 /// Makes the bytes of `origin` a value of its region, given those of the region's arguments.
-fn hold(nodes: &[Node], origin: &Origin, arguments: &BTreeMap<u16, Held>, mask: Option<i32>) -> Held {
+fn hold(nodes: &mut Vec<Node>, origin: &Origin, arguments: &BTreeMap<u16, Held>, mask: Option<i32>) -> Held {
 	match origin {
 		Origin::Here(Source::Load(load)) => Held { value: Link(*load, 0), unmasked: false },
 		Origin::Here(Source::Store(store)) => {
@@ -457,6 +511,7 @@ fn hold(nodes: &[Node], origin: &Origin, arguments: &BTreeMap<u16, Held>, mask: 
 			let Node::Match(matcher) = &nodes[index(*id)] else {
 				unreachable!("the walk found a match")
 			};
+			let matcher = Arc::clone(matcher);
 			let mut matcher = matcher.lock();
 			let output = matcher.result_count();
 			let mut inside = BTreeMap::new();
@@ -469,18 +524,48 @@ fn hold(nodes: &[Node], origin: &Origin, arguments: &BTreeMap<u16, Held>, mask: 
 			for (branch, origin) in matcher.branches.iter().zip(branches) {
 				let mut branch = branch.lock();
 				branch.set_argument_count(argument_count);
-				let held = hold(&branch.nodes, origin, &inside, mask);
-				let results = branch.nodes.pop().expect("a branch ends with its results");
-				let value = match mask {
-					Some(mask) if held.unmasked => masked_value(&mut branch.nodes, held.value, mask),
-					_ => held.value,
-				};
-				branch.nodes.push(results);
+				let held = hold(&mut branch.nodes, origin, &inside, mask);
+				let value = held.masked(&mut branch.nodes, mask);
 				branch.results_mut().sources.push(value);
 			}
 			Held { value: Link(*id, output), unmasked: false }
 		}
+		Origin::Loop { id, round, before } => {
+			let before = before.as_ref().map(|(port, origin)| (*port, hold(nodes, origin, arguments, mask)));
+			let Node::Repeat(repeat) = &nodes[index(*id)] else {
+				unreachable!("the walk found a loop")
+			};
+			let repeat = Arc::clone(repeat);
+			let mut repeat = repeat.lock();
+			let output = repeat.result_count();
+			// Without an origin before the loop, no round reads what it starts with.
+			let initial = before.map_or_else(|| add_before_results(nodes, |nodes| Node::add_i32_into(nodes, 0)), |(_, held)| held.value);
+			repeat.arguments.push(initial);
+			repeat.set_argument_count(output + 1);
+			let inside = before.map(|(port, held)| (port, Held { value: Link(Repeat::ARGUMENTS_ID, output), ..held })).into_iter().collect();
+			let held = hold(&mut repeat.nodes, round, &inside, mask);
+			repeat.results_mut().sources.push(held.value);
+			Held { value: Link(*id, output), unmasked: held.unmasked || before.is_some_and(|(_, held)| held.unmasked) }
+		}
 	}
+}
+
+impl Held {
+	/// What a load of the bytes gives.
+	fn masked(&self, nodes: &mut Vec<Node>, mask: Option<i32>) -> Link {
+		match mask {
+			Some(mask) if self.unmasked => add_before_results(nodes, |nodes| masked_value(nodes, self.value, mask)),
+			_ => self.value,
+		}
+	}
+}
+
+/// Adds nodes to a region, whose results stay its last node.
+fn add_before_results(nodes: &mut Vec<Node>, add: impl FnOnce(&mut Vec<Node>) -> Link) -> Link {
+	let results = nodes.pop_if(|node| matches!(node, Node::FunctionResults(_) | Node::BranchResults(_) | Node::RepeatResults(_)));
+	let added = add(nodes);
+	nodes.extend(results);
+	added
 }
 
 fn masked_value(nodes: &mut Vec<Node>, value: Link, mask: i32) -> Link {
@@ -488,14 +573,15 @@ fn masked_value(nodes: &mut Vec<Node>, value: Link, mask: i32) -> Link {
 	BinaryOperation::add_into(nodes, value, mask, Type::I32, BinaryOperator::And)
 }
 
-/// Forwards each load of bytes that every path through the matches before it defines. The value
-/// becomes an output of the match, as if each branch had returned what it left in memory.
+/// Forwards each load of bytes that every path through the matches and loops before it defines. The value
+/// becomes an output of the match or the loop, as if each branch or round had returned what it left in
+/// memory.
 ///
 /// # Panics
 ///
 /// Panics if a node index does not fit in `u32`, which the graph never produces.
-pub fn forward_loads_out_of_matches(nodes: &mut [Node]) -> Simplified {
-	let accesses = accesses_by_memory(nodes);
+pub fn forward_loads_out_of_regions(nodes: &mut Vec<Node>) -> Simplified {
+	let stores = stores_by_memory(nodes);
 	// the loads of one output's bytes share a value
 	let mut held: HashMap<(Link, u32, i64, i64), Link> = HashMap::new();
 	let mut simplified = Simplified { changed: false, matches: Vec::new(), repeats: Vec::new() };
@@ -503,24 +589,22 @@ pub fn forward_loads_out_of_matches(nodes: &mut [Node]) -> Simplified {
 		let Some((access, Kind::Load(mask))) = access_of(nodes, id) else {
 			continue;
 		};
-		let Walk::Output(output) = walk_back(nodes, &accesses, &access) else {
+		let Walk::Output(output) = walk_back(nodes, &stores, &access) else {
 			continue;
 		};
 		let bytes = (output, access.field, access.offset, access.width);
 		let value = if let Some(&value) = held.get(&bytes) {
 			value
 		} else {
-			let Some(origin) = origin_in_match(nodes, &accesses, &access, output) else {
+			let Some(origin) = origin(nodes, &stores, &Access { memory: output, ..access }) else {
 				continue;
 			};
-			let mut ports = BTreeSet::new();
-			origin.add_arguments(&mut ports);
-			if !ports.is_empty() {
+			if !origin.is_of_region() {
 				continue;
 			}
-			let value = hold(nodes, &origin, &BTreeMap::new(), mask).value;
+			let value = hold(nodes, &origin, &BTreeMap::new(), mask).masked(nodes, mask);
 			held.insert(bytes, value);
-			note_matches(nodes, &origin, &mut simplified.matches);
+			note_regions(nodes, &origin, &mut simplified);
 			value
 		};
 		nodes[id] = forwarded(value, access.buffer);
@@ -529,18 +613,24 @@ pub fn forward_loads_out_of_matches(nodes: &mut [Node]) -> Simplified {
 	simplified
 }
 
-/// Adds the matches of this region that `origin` goes through.
-fn note_matches(nodes: &[Node], origin: &Origin, matches: &mut Vec<Arc<Mutex<Match>>>) {
-	let Origin::Match { id, arguments, .. } = origin else {
-		return;
+/// Adds the matches and loops of this region that `origin` goes through.
+fn note_regions(nodes: &[Node], origin: &Origin, simplified: &mut Simplified) {
+	let (id, before): (_, Vec<&Origin>) = match origin {
+		Origin::Here(_) | Origin::Argument(_) => return,
+		Origin::Match { id, arguments, .. } => (id, arguments.values().collect()),
+		Origin::Loop { id, before, .. } => (id, before.iter().map(|(_, origin)| &**origin).collect()),
 	};
-	if let Node::Match(matcher) = &nodes[index(*id)] {
-		if !matches.iter().any(|noted| Arc::ptr_eq(noted, matcher)) {
-			matches.push(Arc::clone(matcher));
+	match &nodes[index(*id)] {
+		Node::Match(matcher) if !simplified.matches.iter().any(|noted| Arc::ptr_eq(noted, matcher)) => {
+			simplified.matches.push(Arc::clone(matcher));
 		}
+		Node::Repeat(repeat) if !simplified.repeats.iter().any(|noted| Arc::ptr_eq(noted, repeat)) => {
+			simplified.repeats.push(Arc::clone(repeat));
+		}
+		_ => {}
 	}
-	for origin in arguments.values() {
-		note_matches(nodes, origin, matches);
+	for origin in before {
+		note_regions(nodes, origin, simplified);
 	}
 }
 
@@ -557,7 +647,7 @@ type Bytes = (u16, u32, i64, i64);
 
 /// The loads in one branch whose chain reaches the branch arguments untouched.
 fn branch_candidates(nodes: &[Node], branch: usize) -> Vec<(Bytes, Candidate)> {
-	let accesses = accesses_by_memory(nodes);
+	let stores = stores_by_memory(nodes);
 	// a hoisted load stays in its finalized branch, dead, until trimming; never hoist it again
 	let mut referenced = alloc::vec![false; nodes.len()];
 	for node in nodes {
@@ -574,7 +664,7 @@ fn branch_candidates(nodes: &[Node], branch: usize) -> Vec<(Bytes, Candidate)> {
 		let Node::MemoryLoad(MemoryLoad { kind, .. }) = nodes[load] else {
 			continue;
 		};
-		let Walk::Boundary(port) = walk_back(nodes, &accesses, &access) else {
+		let Some(Origin::Argument(port)) = origin(nodes, &stores, &access) else {
 			continue;
 		};
 		let candidate = Candidate {
@@ -602,11 +692,13 @@ fn hoist_candidates(matcher: &Match) -> Vec<(Bytes, Vec<Candidate>)> {
 	grouped
 }
 
-/// How many times each link is read in `nodes`.
+/// How many live nodes take each value, past the identities that pass it on.
 fn use_counts(nodes: &[Node]) -> HashMap<Link, usize> {
 	let mut counts: HashMap<Link, usize> = HashMap::new();
-	for node in nodes {
-		node.for_each_outer(|link| *counts.entry(link).or_default() += 1);
+	for (node, is_live) in nodes.iter().zip(live_nodes(nodes)) {
+		if is_live && !matches!(node, Node::Identity(_)) {
+			node.for_each_outer(|link| *counts.entry(identity_source(nodes, link)).or_default() += 1);
+		}
 	}
 	counts
 }
@@ -644,23 +736,16 @@ fn rewire_load(nodes: &mut [Node], candidate: &Candidate, port: u16) {
 }
 
 /// Hoists one group of branch loads; returns whether it did.
-fn hoist(nodes: &mut Vec<Node>, matcher: &mut Match, context: &Context, bytes: Bytes, loads: &[Candidate]) -> bool {
-	let (port, field, byte_offset, width) = bytes;
+fn hoist(nodes: &mut Vec<Node>, matcher: &mut Match, context: &Context<'_>, bytes: Bytes, loads: &[Candidate]) -> bool {
+	let port = bytes.0;
 	let memory = matcher.arguments[usize::from(port)];
-	if context.uses.get(&memory).copied() != Some(1) {
+	if context.uses.get(&identity_source(nodes, memory)).copied() != Some(1) {
 		return false;
 	}
 	let mut covered: Vec<usize> = loads.iter().map(|candidate| candidate.branch).collect();
 	covered.dedup();
 	let anticipated = covered.len() == matcher.branches.len();
-	let outer = Access {
-		memory: identity_source(nodes, memory),
-		buffer: 0,
-		field,
-		offset: byte_offset,
-		width,
-	};
-	let accessed = matches!(walk_back(nodes, &context.accesses, &outer), Walk::Found(_));
+	let accessed = context.is_accessed(nodes, memory, bytes);
 	if !anticipated && !accessed {
 		return false;
 	}
@@ -679,10 +764,28 @@ fn hoist(nodes: &mut Vec<Node>, matcher: &mut Match, context: &Context, bytes: B
 	true
 }
 
-/// Facts about this region computed once per pass run.
-struct Context {
-	accesses: HashMap<Link, Vec<Link>>,
+/// Facts about a region computed once per pass run.
+struct Context<'a> {
+	stores: HashMap<Link, Vec<Link>>,
 	uses: HashMap<Link, usize>,
+	/// Whether the regions around this one accessed bytes of a memory that they pass to it.
+	is_accessed_around: &'a dyn Fn(Bytes) -> bool,
+}
+
+impl<'a> Context<'a> {
+	fn new(nodes: &[Node], is_accessed_around: &'a dyn Fn(Bytes) -> bool) -> Self {
+		Self { stores: stores_by_memory(nodes), uses: use_counts(nodes), is_accessed_around }
+	}
+
+	/// Whether bytes of the value `memory` of this region were accessed on every path to it.
+	fn is_accessed(&self, nodes: &[Node], memory: Link, (_, field, offset, width): Bytes) -> bool {
+		let access = Access { memory: identity_source(nodes, memory), buffer: 0, field, offset, width };
+		origin(nodes, &self.stores, &access).is_some_and(|origin| {
+			let mut ports = BTreeSet::new();
+			origin.add_arguments(&mut ports);
+			ports.into_iter().all(|port| (self.is_accessed_around)((port, field, offset, width)))
+		})
+	}
 }
 
 /// Moves the match at `id` to the end (after the hoisted loads it now reads), leaving an
@@ -696,41 +799,65 @@ fn move_last(nodes: &mut Vec<Node>, id: usize, result_count: u16) {
 	});
 }
 
-/// Hoists loads out of a match's branches when that cannot add a trap.
-///
-/// The loaded value becomes a new match argument and region-local forwarding then
-/// deduplicates it. A load is hoisted when its chain reaches the branch arguments untouched,
-/// the memory value feeds only the match, and either every branch performs the load or this
-/// region already accessed the same bytes on that chain (memory never shrinks).
-///
-/// # Panics
-///
-/// Panics if a node index does not fit in `u32`, which the graph never produces.
-#[must_use = "propagate whether this pass changed the graph"]
-pub fn hoist_loads_from_branches(nodes: &mut Vec<Node>) -> bool {
-	let context = Context {
-		accesses: accesses_by_memory(nodes),
-		uses: use_counts(nodes),
-	};
-	let mut changed = false;
+/// Hoists the loads in a branch out of the matches in it, where the regions around it make that safe.
+fn hoist_in_branch(branch: &Arc<Mutex<Branch>>, is_accessed_around: &dyn Fn(Bytes) -> bool) -> bool {
+	let mut region = Region::Branch(branch.lock_arc());
+	let nodes = region.nodes_mut();
+	if !nodes.iter().any(|node| matches!(node, Node::Match(_))) {
+		return false;
+	}
+	let context = Context::new(nodes, is_accessed_around);
+	let results = nodes.pop().expect("a branch ends with its results");
+	let changed = hoist_in(nodes, &context).changed;
+	nodes.push(results);
+	if changed {
+		TopologicalCompactor::new().run(&mut region);
+	}
+	changed
+}
+
+fn hoist_in(nodes: &mut Vec<Node>, context: &Context<'_>) -> Simplified {
+	let mut simplified = Simplified::default();
 	for id in 0..nodes.len() {
 		let Node::Match(matcher) = &nodes[id] else {
 			continue;
 		};
 		let matcher = Arc::clone(matcher);
 		let mut guard = matcher.lock();
+		let is_accessed = |bytes: Bytes| context.is_accessed(nodes, guard.arguments[usize::from(bytes.0)], bytes);
+		let is_changed_inside = guard.branches.iter().fold(false, |changed, branch| {
+			stacker::maybe_grow(0x1_0000, 0x10_0000, || hoist_in_branch(branch, &is_accessed)) || changed
+		});
 		let mut hoisted = false;
 		for (bytes, loads) in hoist_candidates(&guard) {
-			hoisted |= hoist(nodes, &mut guard, &context, bytes, &loads);
+			hoisted |= hoist(nodes, &mut guard, context, bytes, &loads);
 		}
 		let result_count = guard.result_count();
 		drop(guard);
 		if hoisted {
 			move_last(nodes, id, result_count);
-			changed = true;
 		}
+		if is_changed_inside {
+			simplified.matches.push(matcher);
+		}
+		simplified.changed |= hoisted || is_changed_inside;
 	}
-	changed
+	simplified
+}
+
+/// Hoists loads out of a match's branches when that cannot add a trap.
+///
+/// The loaded value becomes a new match argument and region-local forwarding then
+/// deduplicates it. A load is hoisted when its chain reaches the branch arguments untouched,
+/// the memory value feeds only the match, and either every branch performs the load or this
+/// region or one around it already accessed the same bytes on that chain (memory never shrinks).
+///
+/// # Panics
+///
+/// Panics if a node index does not fit in `u32`, which the graph never produces.
+pub fn hoist_loads_from_branches(nodes: &mut Vec<Node>) -> Simplified {
+	let context = Context::new(nodes, &|_| false);
+	hoist_in(nodes, &context)
 }
 
 /// Turns each fence that orders at most one source after cell reads whose value nothing uses (the
@@ -810,7 +937,7 @@ fn untie_region(nodes: &mut [Node]) -> bool {
 /// A region, with the region that its match is in when it is a branch.
 struct Scope<'a> {
 	nodes: &'a [Node],
-	accesses: HashMap<Link, Vec<Link>>,
+	stores: HashMap<Link, Vec<Link>>,
 	outer: Option<(&'a Scope<'a>, &'a [Link])>,
 }
 
@@ -823,7 +950,7 @@ enum Wanted {
 
 impl<'a> Scope<'a> {
 	fn new(nodes: &'a [Node], outer: Option<(&'a Scope<'a>, &'a [Link])>) -> Self {
-		Self { nodes, accesses: accesses_by_memory(nodes), outer }
+		Self { nodes, stores: stores_by_memory(nodes), outer }
 	}
 
 	fn wanted(&self, value: Link) -> Wanted {
@@ -833,7 +960,7 @@ impl<'a> Scope<'a> {
 	/// Whether the bytes of `access` hold `value` already, by what last read or wrote them in this region
 	/// or in those around it.
 	fn holds(&self, access: &Access, value: Wanted) -> bool {
-		match walk_back(self.nodes, &self.accesses, access) {
+		match walk_back(self.nodes, &self.stores, access) {
 			Walk::Found(Source::Store(previous)) => {
 				let Node::MemoryStore(earlier) = &self.nodes[index(previous)] else { return false };
 
@@ -957,13 +1084,13 @@ pub(crate) fn live_nodes(nodes: &[Node]) -> Vec<bool> {
 #[must_use = "propagate whether this pass changed the graph"]
 pub fn eliminate_dead_stores(nodes: &mut [Node]) -> bool {
 	let accesses = accesses_by_memory(nodes);
-	// for each node, the (user, link) pairs that read one of its ports
+	// for each node, the (live user, link) pairs that read one of its ports
 	let mut users: Vec<Vec<(u32, Link)>> = Vec::new();
 	users.resize_with(nodes.len(), Vec::new);
-	for (id, node) in nodes.iter().enumerate() {
-		node.for_each_outer(|link| {
-			users[index(link.0)].push((u32::try_from(id).unwrap(), link));
-		});
+	for ((id, node), is_live) in nodes.iter().enumerate().zip(live_nodes(nodes)) {
+		if is_live {
+			node.for_each_outer(|link| users[index(link.0)].push((u32::try_from(id).unwrap(), link)));
+		}
 	}
 	let dead: Vec<(usize, u32)> = (0..nodes.len())
 		.filter_map(|id| match access_of(nodes, id) {
@@ -1009,16 +1136,18 @@ fn carried_through(matcher: &Match, slot: u16) -> Option<Vec<u16>> {
 	ports
 }
 
-/// The result ports of a branch's `nodes` that return `argument` unchanged, when every use of it
+/// The result ports of a branch's `nodes` that return `argument` unchanged, when every live use of it
 /// (and of whatever only passes it on) just carries it there; None otherwise.
 fn carried_in(nodes: &[Node], argument: Link) -> Option<Vec<u16>> {
 	// the links that are the argument: it, identity outputs and carrying match outputs of it
 	let mut carry = alloc::vec![argument];
 	let mut ports = Vec::new();
-	for (id, node) in nodes.iter().enumerate() {
+	for ((id, node), is_live) in nodes.iter().enumerate().zip(live_nodes(nodes)) {
 		let id = u32::try_from(id).unwrap();
 		let mut uses_it = false;
-		node.for_each_outer(|link| uses_it |= carry.contains(&link));
+		if is_live {
+			node.for_each_outer(|link| uses_it |= carry.contains(&link));
+		}
 		if !uses_it {
 			continue;
 		}
@@ -1167,13 +1296,49 @@ mod tests {
 	use ir_graph::{
 		Link, Node,
 		operation::{Aggregate, Export, Extract, Fence, Identity, LoadType, Location, MemoryLoad, MemoryStore, MutableGet, StoreType},
-		region::Match,
+		region::{Match, Repeat},
 	};
 
-	use super::{
-		eliminate_dead_stores, eliminate_redundant_stores, forward_loads, forward_loads_out_of_matches,
-		hoist_loads_from_branches, untie_dead_reads,
-	};
+	use super::untie_dead_reads;
+	use crate::simplify::known_bits::Simplified;
+
+	/// Exports what nothing uses, as only what a region gives is live.
+	fn export_ends(nodes: &mut Vec<Node>) {
+		let mut is_used = alloc::vec![false; nodes.len()];
+		for node in &*nodes {
+			node.for_each_outer(|link| is_used[link.0 as usize] = true);
+		}
+		for (id, is_used) in (0..).zip(is_used) {
+			if !is_used && !matches!(nodes[id as usize], Node::Export(_)) {
+				let _ = Export::add_into(nodes, "end".into(), Link(id, 0));
+			}
+		}
+	}
+
+	fn eliminate_dead_stores(nodes: &mut Vec<Node>) -> bool {
+		export_ends(nodes);
+		super::eliminate_dead_stores(nodes)
+	}
+
+	fn eliminate_redundant_stores(nodes: &mut Vec<Node>) -> bool {
+		export_ends(nodes);
+		super::eliminate_redundant_stores(nodes)
+	}
+
+	fn forward_loads(nodes: &mut Vec<Node>) -> bool {
+		export_ends(nodes);
+		super::forward_loads(nodes)
+	}
+
+	fn forward_loads_out_of_regions(nodes: &mut Vec<Node>) -> Simplified {
+		export_ends(nodes);
+		super::forward_loads_out_of_regions(nodes)
+	}
+
+	fn hoist_loads_from_branches(nodes: &mut Vec<Node>) -> bool {
+		export_ends(nodes);
+		super::hoist_loads_from_branches(nodes).changed
+	}
 
 	/// The lifter's access shape: buffer read, access, fence joining the memory value.
 	fn store(nodes: &mut Vec<Node>, memory: Link, offset: i32, value: Link, kind: StoreType) -> Link {
@@ -1309,7 +1474,7 @@ mod tests {
 	fn forwards_out(nodes: &mut Vec<Node>, memory: Link, on_false: Body, on_true: Body) -> bool {
 		let after = branches(nodes, memory, on_false, on_true);
 		let (loaded, _) = load(nodes, after, 0x10, LoadType::I32_U16);
-		let changed = forward_loads_out_of_matches(nodes).changed;
+		let changed = forward_loads_out_of_regions(nodes).changed;
 		assert_eq!(changed, !is_load(nodes, loaded));
 		changed
 	}
@@ -1327,6 +1492,65 @@ mod tests {
 		let (mut nodes, m0) = setup();
 		let m1 = write(&mut nodes, m0);
 		assert!(forwards_out(&mut nodes, m1, nothing, |inner, memory| branches(inner, memory, nothing, write)));
+	}
+
+	/// Whether a load after a loop, whose rounds run this on a memory, is forwarded.
+	fn forwards_out_of_loop(nodes: &mut Vec<Node>, memory: Link, round: Body) -> bool {
+		let after = looped(nodes, memory, round);
+		let (loaded, _) = load(nodes, after, 0x10, LoadType::I32_U16);
+		let changed = forward_loads_out_of_regions(nodes).changed;
+		assert_eq!(changed, !is_load(nodes, loaded));
+		changed
+	}
+
+	/// The memory after a loop whose rounds run this on it.
+	fn looped(nodes: &mut Vec<Node>, memory: Link, round: Body) -> Link {
+		let id = Repeat::add_into(nodes, alloc::vec![memory], |inner, arguments| {
+			let after = round(inner, Link(arguments, 0));
+			(alloc::vec![after], Node::add_i32_into(inner, 0))
+		});
+		Link(id, 0)
+	}
+
+	#[test]
+	fn forwards_out_of_a_loop_whose_rounds_define_the_bytes() {
+		for round in [write, read, |inner, memory| looped(inner, memory, write), |inner, memory| branches(inner, memory, write, read)] as [Body; 4] {
+			let (mut nodes, m0) = setup();
+			assert!(forwards_out_of_loop(&mut nodes, m0, round));
+		}
+	}
+
+	#[test]
+	fn forwards_out_of_a_loop_past_rounds_that_leave_them() {
+		for round in [nothing, |inner, memory| branches(inner, memory, nothing, write)] as [Body; 2] {
+			let (mut nodes, m0) = setup();
+			assert!(!forwards_out_of_loop(&mut nodes, m0, round));
+			let (mut nodes, m0) = setup();
+			let m1 = write(&mut nodes, m0);
+			assert!(forwards_out_of_loop(&mut nodes, m1, round));
+		}
+	}
+
+	#[test]
+	fn hoists_a_load_past_regions_that_leave_the_bytes() {
+		let past = |after: Body| {
+			let (mut nodes, m0) = setup();
+			let m1 = write(&mut nodes, m0);
+			branches(&mut nodes, m1, nothing, after);
+			hoist_loads_from_branches(&mut nodes)
+		};
+		assert!(past(|inner, memory| {
+			let after = branches(inner, memory, nothing, nothing);
+			read(inner, after)
+		}));
+		assert!(past(|inner, memory| {
+			let after = looped(inner, memory, nothing);
+			read(inner, after)
+		}));
+		assert!(!past(|inner, memory| {
+			let after = branches(inner, memory, nothing, write);
+			read(inner, after)
+		}));
 	}
 
 	#[test]
@@ -1376,6 +1600,19 @@ mod tests {
 		branches(&mut nodes, m1, nothing, read);
 		assert!(hoist_loads_from_branches(&mut nodes));
 		assert_eq!(used_branch_loads(&nodes), 0);
+	}
+
+	#[test]
+	fn hoists_load_in_nested_branches_known_in_parent() {
+		let nested: Body = |inner, memory| branches(inner, memory, nothing, |inner, memory| branches(inner, memory, read, nothing));
+		let (mut nodes, m0) = setup();
+		let m1 = write(&mut nodes, m0);
+		branches(&mut nodes, m1, nested, nothing);
+		assert!(hoist_loads_from_branches(&mut nodes));
+		assert!(!hoist_loads_from_branches(&mut nodes));
+		let (mut nodes, m0) = setup();
+		branches(&mut nodes, m0, nested, nothing);
+		assert!(!hoist_loads_from_branches(&mut nodes));
 	}
 
 	#[test]
