@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use ir_graph::{
 	Link, Node, Region,
-	operation::integer::{BinaryOperation, BinaryOperator, CompareOperation, CompareOperator, Type},
+	operation::{
+		Identity,
+		integer::{BinaryOperation, BinaryOperator, CompareOperation, CompareOperator, Type},
+	},
 	region::{Branch, Function, Match, Repeat},
 	region_driver,
 };
@@ -375,6 +378,23 @@ fn carried_twice(repeat: &Term, choices: &mut impl Iterator<Item = bool>) -> Ter
 	Term::Loop { initial: twice(initial), results: twice(&results), condition, port: *port }
 }
 
+/// What a loop over the arguments, the number of the round and a value starts with.
+fn first_round(value: Term) -> impl Iterator<Item = Term> {
+	(0..ARGUMENTS).map(Term::Argument).chain([Term::Constant(0), value])
+}
+
+/// What a round of that loop gives, where `value` is of what the round before gave.
+fn round(value: Term) -> impl Iterator<Item = Term> {
+	let next = Term::Binary(BinaryOperator::Add, Box::new(Term::Argument(ARGUMENTS)), Box::new(Term::Constant(1)));
+	(0..ARGUMENTS).map(Term::Argument).chain([next, value])
+}
+
+/// Whether `test` holds and the round is before round `last`.
+fn before_round(last: i32, test: Term) -> Term {
+	let is_before = Term::Compare(CompareOperator::LessThan { is_signed: true }, Box::new(Term::Argument(ARGUMENTS)), Box::new(Term::Constant(last)));
+	Term::Binary(BinaryOperator::And, Box::new(is_before), Box::new(test))
+}
+
 /// How many values the loops of a function carry.
 fn carry_count(function: &Arc<Mutex<Function>>) -> u16 {
 	let mut count = 0;
@@ -462,6 +482,13 @@ fn add_tests_in_a_row(nodes: &mut Vec<Node>, arguments: u32, tests: &[Term], val
 		},
 		|nodes, _| vec![Node::add_i32_into(nodes, 0), Node::add_path_into(nodes, Some(1))],
 	)
+}
+
+/// Adds a node whose ports are `values`, to add terms of them.
+fn add_passed(nodes: &mut Vec<Node>, values: &[Link]) -> u32 {
+	let id = u32::try_from(nodes.len()).unwrap();
+	nodes.push(Node::Identity(Identity { sources: values.iter().copied().collect() }));
+	id
 }
 
 /// Every pair of values that the arguments are tested with.
@@ -614,6 +641,65 @@ proptest! {
 		let [without, with] = [&repeat, &more].map(after_passes);
 		prop_assert_eq!(carry_count(&without), carry_count(&with));
 		prop_assert_eq!(term(&without), term(&with));
+	}
+
+	/// The loop around the other one goes on by a test of what that one gives, which the inner loop can make as
+	/// well. What comes after the inner loop is work.
+	#[test]
+	fn a_loop_that_begins_with_a_loop_is_one_loop(
+		start in constant(), next in work(ARGUMENTS + 2), rest in work(ARGUMENTS + 2), tests in prop::array::uniform2(condition(ARGUMENTS + 2)),
+		rounds in 1..=ROUNDS_OF_LOOP, is_decided_inside in any::<bool>()
+	) {
+		let (value, count) = (ARGUMENTS + 1, ARGUMENTS + 2);
+		let [goes_on, goes_on_outside] = tests.map(|test| before_round(rounds, test));
+		let add_round = |nodes: &mut Vec<Node>, carried: u32| -> (Vec<Link>, Link) {
+			(round(next.clone()).map(|result| result.add(nodes, carried, count)).collect(), goes_on.add(nodes, carried, count))
+		};
+		let looping = |body: &dyn Fn(&mut Vec<Node>, u32) -> (Vec<Link>, Link)| {
+			Function::create(ARGUMENTS, |nodes, passed| {
+				let initial = first_round(start.clone()).map(|term| term.add(nodes, passed, ARGUMENTS)).collect();
+				vec![Link(Repeat::add_into(nodes, initial, |nodes, carried| body(nodes, carried)), value)]
+			})
+		};
+		let nested = looping(&|nodes, carried| {
+			let mut initial: Vec<Link> = (0..count).map(|port| Link(carried, port)).collect();
+			initial.push(Node::add_i32_into(nodes, 0));
+			let inner = Repeat::add_into(nodes, initial, |nodes, carried| {
+				let (mut given, goes_on) = add_round(nodes, carried);
+				let after = add_passed(nodes, &given);
+				given.push(goes_on_outside.add(nodes, after, count));
+				(given, goes_on)
+			});
+			let mut results: Vec<Link> = (0..value).map(|port| Link(inner, port)).collect();
+			results.push(rest.add(nodes, inner, count));
+			let goes_on = if is_decided_inside { Link(inner, count) } else { goes_on_outside.add(nodes, inner, count) };
+			(results, goes_on)
+		});
+		let one = looping(&|nodes, carried| {
+			let (mut given, goes_on) = add_round(nodes, carried);
+			let choice = Match::add_if_into(
+				nodes,
+				given.clone(),
+				goes_on,
+				|nodes, arguments| {
+					let paths = [0, 1].map(|path| Term::Path(Some(path))).to_vec();
+					let again = Term::Select(Box::new(goes_on_outside.clone()), paths);
+					vec![rest.add(nodes, arguments, count), again.add(nodes, arguments, count)]
+				},
+				|nodes, arguments| vec![Link(arguments, value), Node::add_path_into(nodes, Some(1))],
+			);
+			given[usize::from(value)] = Link(choice, 0);
+			(given, Link(choice, 1))
+		});
+		let before = term(&nested);
+		for function in [&nested, &one] {
+			run(function, usize::MAX);
+		}
+		let after = term(&nested);
+		for arguments in inputs() {
+			prop_assert_eq!(before.eval(&arguments), after.eval(&arguments), "{:?} of {:?}", arguments, after);
+		}
+		prop_assert_eq!(after, term(&one));
 	}
 
 	#[test]

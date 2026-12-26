@@ -541,7 +541,7 @@ impl Walk {
 }
 
 /// Whether a loop's body reads what it is given for a carry.
-fn reads_carry(repeat: &Repeat, port: u16) -> bool {
+pub(crate) fn reads_carry(repeat: &Repeat, port: u16) -> bool {
 	let live = live_nodes(&repeat.nodes);
 	let mut is_read = false;
 

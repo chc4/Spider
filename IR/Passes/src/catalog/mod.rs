@@ -461,6 +461,15 @@ define_optimizations!(
 	),
 	(
 		[],
+		merge_loops,
+		LoopMerging,
+		"merge-loops",
+		Two,
+		ControlFolding,
+		"Merge a loop with the loop that it begins with, since both go back to the same place."
+	),
+	(
+		[],
 		number_paths,
 		PathNumbering,
 		"number-paths",
