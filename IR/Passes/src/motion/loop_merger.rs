@@ -27,7 +27,7 @@ use ir_graph::{
 };
 
 use crate::{
-	analysis::paths::is_path,
+	analysis::kinds::is_path,
 	simplify::{known_bits::Simplified, path_numbering::reads_carry},
 };
 

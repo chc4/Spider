@@ -1,11 +1,12 @@
-//! The register-reuse hint: which operand's register an output port would like.
+//! Which operand a node's output carries on.
 
-use ir_graph::{Link, Node, operation};
+use crate::{Link, Node, operation};
 
-/// Returns the operand whose register the core node's port would like to reuse.
+/// Returns the operand that a core node passes on at this port: the reference whose state after the node
+/// the port is, or the value itself.
 #[must_use]
 #[expect(clippy::too_many_lines, reason = "exhaustive match over node variants")]
-pub fn reuse_hint(node: &Node, port: u16) -> Option<Link> {
+pub fn state_source(node: &Node, port: u16) -> Option<Link> {
 	match node {
 		Node::Function(_)
 		| Node::Match(_)

@@ -13,6 +13,6 @@ mod successor_finder;
 
 pub mod demand;
 pub mod interpret;
+pub mod kinds;
 pub mod known_bits;
-pub mod paths;
 pub mod work;

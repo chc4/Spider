@@ -18,14 +18,14 @@ pub fn lift(bytes: Vec<u8>, optimizations: Optimizations) -> Arc<Mutex<Function>
 
 	drop(bytes);
 
-	paths::into_integers(&root);
-
 	{
 		let mut optimizer = Optimizer::new();
 		let configuration = OptimizationConfiguration::with_maximum_rounds(optimizations);
 
 		optimizer.run(&root, &configuration, &mut |_, _| Simplified::default());
 	}
+
+	paths::into_integers(&root);
 
 	root
 }

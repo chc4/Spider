@@ -9,9 +9,11 @@ use ir_graph::{Node, region::Function};
 
 use self::{classes::Classes, coalescer::Coalescer, collector::Collector, sweeper::Sweeper};
 
+/// The operand whose register a core node's port would like to reuse.
+pub use ir_graph::state_source as reuse_hint;
+
 pub use self::{
 	arena::{Arena, DEFERRED, Handoff},
-	hint::reuse_hint,
 	policy::{Effect, Policy},
 };
 
@@ -19,7 +21,6 @@ mod arena;
 mod classes;
 mod coalescer;
 mod collector;
-mod hint;
 mod policy;
 mod sweeper;
 mod value;

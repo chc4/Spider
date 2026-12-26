@@ -44,7 +44,7 @@ fn index(id: u32) -> usize {
 
 /// The argument by which the branches of a match have `link`, whose source this is. A value has one
 /// argument, so that branches that pass it on are seen to give the same.
-fn argument(matcher: &mut Match, link: Link) -> Link {
+pub(super) fn argument(matcher: &mut Match, link: Link) -> Link {
 	let port = matcher.arguments.iter().position(|&argument| argument == link).unwrap_or_else(|| {
 		matcher.arguments.push(link);
 
@@ -273,7 +273,7 @@ impl Earlier {
 }
 
 /// Adds what a branch does with these arguments, and gives its results.
-fn copy_branch(nodes: &mut Vec<Node>, branch: &Mutex<Branch>, arguments: &[Link]) -> Vec<Link> {
+pub(super) fn copy_branch(nodes: &mut Vec<Node>, branch: &Mutex<Branch>, arguments: &[Link]) -> Vec<Link> {
 	let branch = branch.lock();
 	let copy = branch.duplicate(Weak::clone(&branch.parent));
 	let body = core::mem::take(&mut copy.lock().nodes);

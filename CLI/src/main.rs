@@ -34,8 +34,6 @@ fn build_root(
 		Source::WebAssembly => sources::from_web_assembly(data),
 	};
 
-	paths::into_integers(&root);
-
 	let mut optimizer = Optimizer::new();
 
 	match target {
@@ -43,6 +41,8 @@ fn build_root(
 		Target::LuaJIT => optimizer.run(&root, configuration, &mut luajit_lower::apply),
 		Target::Json => optimizer.run(&root, configuration, &mut |_, _| Simplified::default()),
 	}
+
+	paths::into_integers(&root);
 
 	root
 }

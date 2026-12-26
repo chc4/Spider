@@ -282,6 +282,11 @@ fn work(arguments: u16) -> impl Strategy<Value = Term> {
 	})
 }
 
+/// What a loop does or gives on its way out.
+fn leaving(arguments: u16) -> impl Strategy<Value = Term> {
+	prop_oneof![2 => work(arguments), 1 => constant(), 1 => (0..arguments).prop_map(Term::Argument)]
+}
+
 /// The most paths that a generated choice is between.
 const PATHS: u16 = 4;
 
@@ -482,6 +487,83 @@ fn add_tests_in_a_row(nodes: &mut Vec<Node>, arguments: u32, tests: &[Term], val
 		},
 		|nodes, _| vec![Node::add_i32_into(nodes, 0), Node::add_path_into(nodes, Some(1))],
 	)
+}
+
+/// What a round does after a test of what it has so far: where the test does not hold it leaves the loop with a
+/// value, and otherwise it computes one more and goes to the next.
+#[derive(Clone, Debug)]
+struct Way {
+	test: Term,
+	leaves_with: Term,
+	next: Term,
+}
+
+/// The ways out of a round. Each is of the arguments and the values computed before it.
+fn ways() -> impl Strategy<Value = Vec<Way>> {
+	let way = |count| (condition(count), leaving(count), work(count)).prop_map(|(test, leaves_with, next)| Way { test, leaves_with, next });
+	(way(ARGUMENTS + 2), way(ARGUMENTS + 3), way(ARGUMENTS + 4), 1..=3_usize).prop_map(|(first, second, third, count)| {
+		let mut ways = vec![first, second, third];
+		ways.truncate(count);
+		ways
+	})
+}
+
+/// Adds the matches of a round that takes these ways, of `count` values. They give what the round does and
+/// whether the loop goes on, as a path or as an integer. One that takes no way out does while `again` holds.
+fn add_ways(nodes: &mut Vec<Node>, arguments: u32, count: u16, ways: &[Way], again: &Term, is_on_path: bool) -> Vec<Link> {
+	let choice = |choice: u16| if is_on_path { Term::Path(Some(choice)) } else { Term::Constant(choice.into()) };
+	let [way, rest @ ..] = ways else {
+		let goes_on = if is_on_path { Term::Select(Box::new(again.clone()), vec![choice(0), choice(1)]) } else { again.clone() };
+		return vec![Link(arguments, count - 1), goes_on.add(nodes, arguments, count)];
+	};
+	let test = way.test.add(nodes, arguments, count);
+	let passed = (0..count).map(|port| Link(arguments, port)).collect();
+	let id = Match::add_if_into(
+		nodes,
+		passed,
+		test,
+		|nodes, arguments| vec![way.leaves_with.add(nodes, arguments, count), choice(0).add(nodes, arguments, count)],
+		|nodes, arguments| {
+			let mut passed: Vec<Link> = (0..count).map(|port| Link(arguments, port)).collect();
+			passed.push(way.next.add(nodes, arguments, count));
+			let after = add_passed(nodes, &passed);
+			add_ways(nodes, after, count + 1, rest, again, is_on_path)
+		},
+	);
+	vec![Link(id, 0), Link(id, 1)]
+}
+
+/// A loop whose rounds take these ways, and go on after them while `again` holds.
+#[derive(Clone, Debug)]
+struct SeveralWaysOut {
+	start: Term,
+	ways: Vec<Way>,
+	again: Term,
+	is_on_path: bool,
+}
+
+impl SeveralWaysOut {
+	fn build(&self) -> Arc<Mutex<Function>> {
+		let (value, count) = (ARGUMENTS + 1, ARGUMENTS + 2);
+		Function::create(ARGUMENTS, |nodes, passed| {
+			let initial = first_round(self.start.clone()).map(|term| term.add(nodes, passed, ARGUMENTS)).collect();
+			let id = Repeat::add_into(nodes, initial, |nodes, carried| {
+				let mut results: Vec<Link> = round(Term::Argument(value)).map(|result| result.add(nodes, carried, count)).collect();
+				let after = add_passed(nodes, &results);
+				let [given, goes_on] = add_ways(nodes, after, count, &self.ways, &self.again, self.is_on_path)[..] else {
+					panic!("a round gives two values")
+				};
+				results[usize::from(value)] = given;
+				(results, goes_on)
+			});
+			vec![Link(id, value)]
+		})
+	}
+}
+
+fn several_ways_out() -> impl Strategy<Value = SeveralWaysOut> {
+	(constant(), ways(), condition(ARGUMENTS + 2), 1..=ROUNDS_OF_LOOP, any::<bool>())
+		.prop_map(|(start, ways, test, rounds, is_on_path)| SeveralWaysOut { start, ways, again: before_round(rounds, test), is_on_path })
 }
 
 /// Adds a node whose ports are `values`, to add terms of them.
@@ -700,6 +782,81 @@ proptest! {
 			prop_assert_eq!(before.eval(&arguments), after.eval(&arguments), "{:?} of {:?}", arguments, after);
 		}
 		prop_assert_eq!(after, term(&one));
+	}
+
+	#[test]
+	fn a_loop_with_several_ways_out_returns_what_it_did(repeat in several_ways_out(), limit in any::<prop::sample::Index>()) {
+		let before = term(&repeat.build());
+		let [function, stopped] = [(); 2].map(|()| repeat.build());
+		let rewrites = run(&function, usize::MAX);
+		run(&stopped, limit.index(rewrites + 1));
+		for after in [function, stopped] {
+			let after = term(&after);
+			for arguments in inputs() {
+				prop_assert_eq!(before.eval(&arguments), after.eval(&arguments), "{:?} of {:?}", arguments, after);
+			}
+		}
+	}
+
+	#[test]
+	fn a_loop_with_several_ways_out_settles(repeat in several_ways_out()) {
+		let function = repeat.build();
+		run(&function, usize::MAX);
+		let settled = term(&function);
+		run(&function, usize::MAX);
+		prop_assert_eq!(settled, term(&function));
+	}
+
+	/// A loop goes on where every test holds, and gives what the first that does not has for it. That is made in
+	/// the loop, or after it where the loop gives a path that says which it is.
+	#[test]
+	fn work_on_the_way_out_of_a_loop_is_after_it(
+		start in constant(), next in work(ARGUMENTS + 2), ways in prop::collection::vec((condition(ARGUMENTS + 2), leaving(ARGUMENTS + 2)), 1..=3),
+		rounds in 1..=ROUNDS_OF_LOOP
+	) {
+		let (value, count) = (ARGUMENTS + 1, ARGUMENTS + 2);
+		let ways: Vec<(Term, Term)> = ways.into_iter().map(|(test, work)| (before_round(rounds, test), work)).collect();
+		// What the last test that holds gives, or what `leave` does for the first that does not.
+		let choose = |goes_on: Term, leave: &dyn Fn(usize) -> Term| {
+			ways.iter().enumerate().rev().fold(goes_on, |goes_on, (way, (test, _))| Term::Select(Box::new(test.clone()), vec![leave(way), goes_on]))
+		};
+		let path = |path: usize| Term::Path(Some(u16::try_from(path).unwrap()));
+		let looping = |given: Term, way: Option<Term>| {
+			Function::create(ARGUMENTS, |nodes, passed| {
+				let mut initial: Vec<Link> = first_round(start.clone()).map(|term| term.add(nodes, passed, ARGUMENTS)).collect();
+				if way.is_some() {
+					initial.push(Node::add_path_into(nodes, None));
+				}
+				let id = Repeat::add_into(nodes, initial, |nodes, carried| {
+					let mut results: Vec<Link> = round(next.clone()).map(|result| result.add(nodes, carried, count)).collect();
+					let after = add_passed(nodes, &results);
+					results[usize::from(value)] = given.add(nodes, after, count);
+					results.extend(way.as_ref().map(|way| way.add(nodes, after, count)));
+					(results, choose(path(1), &|_| path(0)).add(nodes, after, count))
+				});
+				let Some(_) = way else { return vec![Link(id, value)] };
+				let passed = (0..count).map(|port| Link(id, port)).collect();
+				let matcher = Match::create(passed, Link(id, count), |parent, count| {
+					let work = |(_, work): &(Term, Term)| Branch::create(parent.clone(), count, |nodes, arguments| vec![work.add(nodes, arguments, count)]);
+					// A match has two branches at least.
+					ways.iter().chain((ways.len() == 1).then(|| &ways[0])).map(work).collect()
+				});
+				matcher.lock().is_on_path = true;
+				nodes.push(Node::Match(matcher));
+				vec![Link(u32::try_from(nodes.len()).unwrap() - 1, 0)]
+			})
+		};
+		let inside = looping(choose(Term::Argument(value), &|way| ways[way].1.clone()), None);
+		let after = looping(Term::Argument(value), Some(choose(Term::Path(None), &path)));
+		let before = term(&inside);
+		for function in [&inside, &after] {
+			run(function, usize::MAX);
+		}
+		let moved = term(&inside);
+		for arguments in inputs() {
+			prop_assert_eq!(before.eval(&arguments), moved.eval(&arguments), "{:?} of {:?}", arguments, moved);
+		}
+		prop_assert_eq!(moved, term(&after));
 	}
 
 	#[test]

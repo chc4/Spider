@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use ir_graph::{Region, Shape, region::Function, region_driver};
 use ir_passes::{
 	catalog::{OptimizationStages, Optimizations},
-	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition, merge_loops, move_chosen_match},
+	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition, merge_loops, move_chosen_match, move_loop_exits},
 	normalize::{ConstantIsolator, DeadPortEliminator, TopologicalCompactor, identity},
 	simplify::{CommonNodeEliminator, conditions, control_folder, isle, known_bits, memory_chain, order_weakening, path_numbering},
 };
@@ -136,6 +136,9 @@ impl Optimizer {
 		});
 		pass!(optimizations.merge_loops, "merge-loops", |_, region| {
 			nested(merge_loops(region.nodes_mut()))
+		});
+		pass!(optimizations.move_loop_exits, "move-loop-exits", |_, region| {
+			nested(move_loop_exits(region.nodes_mut()))
 		});
 		pass!(optimizations.move_invariant_ports, "invariant-port-mover", |this, region| {
 			this.invariant_port_mover.run(region.nodes_mut())

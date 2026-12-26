@@ -29,11 +29,11 @@ impl Compiler {
 		lower_target_nodes: &mut dyn FnMut(&mut Region, &Optimizations) -> Simplified,
 	) -> Arc<Mutex<Function>> {
 		let function = self.lifter.run(data);
-		paths::into_integers(&function);
 		let configuration = OptimizationConfiguration::with_maximum_rounds(optimizations);
 
 		self.optimizer
 			.run(&function, &configuration, lower_target_nodes);
+		paths::into_integers(&function);
 
 		function
 	}

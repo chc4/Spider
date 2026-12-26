@@ -470,6 +470,15 @@ define_optimizations!(
 	),
 	(
 		[],
+		move_loop_exits,
+		LoopExitMotion,
+		"move-loop-exits",
+		Two,
+		ControlFolding,
+		"Move the work of a branch that always leaves a loop to after the loop."
+	),
+	(
+		[],
 		number_paths,
 		PathNumbering,
 		"number-paths",
