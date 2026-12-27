@@ -3,6 +3,7 @@ use core::ops::Range;
 use list::resizable::Resizable;
 
 /// A basic block in the control flow graph.
+#[derive(Clone)]
 pub struct BasicBlock {
 	/// The predecessor block indices.
 	pub predecessors: Resizable<u16, 7>,

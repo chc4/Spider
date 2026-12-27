@@ -226,10 +226,19 @@ fn after_rewrites(program: &Term, rewrite_limit: usize) -> (Arc<Mutex<Function>>
 
 /// Runs the passes for no more than `rewrite_limit` rewrites, and gives how many there were.
 fn run(function: &Arc<Mutex<Function>>, rewrite_limit: usize) -> usize {
-	let configuration = OptimizationConfiguration { optimizations: Optimizations::all(), round_limit: ROUNDS, rewrite_limit };
+	run_within(function, ROUNDS, rewrite_limit)
+}
+
+fn run_within(function: &Arc<Mutex<Function>>, round_limit: u32, rewrite_limit: usize) -> usize {
+	let configuration = OptimizationConfiguration { optimizations: Optimizations::all(), round_limit, rewrite_limit };
 	let mut optimizer = Optimizer::new();
 	optimizer.run(function, &configuration, &mut |_, _| Simplified::default());
 	optimizer.rewrites().len()
+}
+
+/// Whether the passes come to an end on a function by themselves.
+fn settles(function: &Arc<Mutex<Function>>) -> bool {
+	run_within(function, u32::MAX, MOST_REWRITES) < MOST_REWRITES
 }
 
 fn term(function: &Mutex<Function>) -> Term {
@@ -242,6 +251,9 @@ fn term(function: &Mutex<Function>) -> Term {
 fn optimized(program: &Term) -> Term {
 	term(&after_passes(program))
 }
+
+/// More rewrites than any program here takes.
+const MOST_REWRITES: usize = 2000;
 
 /// Values around those that the generated constants compare with.
 const VALUES: [i32; 10] = [0, 1, 2, 3, 4, 5, i32::MAX, i32::MIN, -2, -1];
@@ -895,11 +907,63 @@ proptest! {
 
 	#[test]
 	fn a_loop_with_several_ways_out_settles(repeat in several_ways_out()) {
-		let function = repeat.build();
-		run(&function, usize::MAX);
-		let settled = term(&function);
-		run(&function, usize::MAX);
-		prop_assert_eq!(settled, term(&function));
+		prop_assert!(settles(&repeat.build()));
+	}
+
+	/// A loop takes turns, and leaves only from the second. No round reads the turn that it hands on on its way out.
+	#[test]
+	fn a_loop_that_takes_turns_settles(
+		start in constant(), works in prop::array::uniform3(leaving(ARGUMENTS + 2)), tests in prop::array::uniform2(condition(ARGUMENTS)),
+		left_with in 0..2_u16, is_on_path in any::<bool>(), is_read in any::<bool>()
+	) {
+		let (value, count) = (ARGUMENTS + 1, ARGUMENTS + 2);
+		let path = |nodes: &mut Vec<Node>, path| Node::add_path_into(nodes, Some(path));
+		let turn = |turn: u16| if is_on_path { Term::Path(Some(turn)) } else { Term::Constant(turn.into()) };
+		let [starts_with, goes_on] = &tests;
+		let [first, second, last] = &works;
+		let function = Function::create(ARGUMENTS, |nodes, passed| {
+			let mut initial: Vec<Link> = first_round(start).map(|term| term.add(nodes, passed, ARGUMENTS)).collect();
+			initial.push(Term::Select(Box::new(starts_with.clone()), vec![turn(0), turn(1)]).add(nodes, passed, ARGUMENTS));
+			let id = Repeat::add_into(nodes, initial, |nodes, carried| {
+				let mut results: Vec<Link> = round(Term::Argument(value)).map(|result| result.add(nodes, carried, count)).collect();
+				let passed = (0..count).map(|port| Link(carried, port)).collect();
+				let matcher = Match::create(passed, Link(carried, count), |parent, count| {
+					let first = Branch::create(parent.clone(), count, |nodes, arguments| {
+						vec![first.add(nodes, arguments, count), turn(1).add(nodes, arguments, count), path(nodes, 1)]
+					});
+					let second = Branch::create(parent.clone(), count, |nodes, arguments| {
+						let passed = (0..count).map(|port| Link(arguments, port)).collect();
+						let goes_on = goes_on.add(nodes, arguments, count);
+						let id = Match::add_if_into(
+							nodes,
+							passed,
+							goes_on,
+							|nodes, arguments| vec![last.add(nodes, arguments, count), turn(left_with).add(nodes, arguments, count), path(nodes, 0)],
+							|nodes, arguments| vec![second.add(nodes, arguments, count), turn(0).add(nodes, arguments, count), path(nodes, 1)],
+						);
+						(0..3).map(|port| Link(id, port)).collect()
+					});
+					vec![first, second]
+				});
+				matcher.lock().is_on_path = is_on_path;
+				nodes.push(Node::Match(matcher));
+				let id = u32::try_from(nodes.len()).unwrap() - 1;
+				results[usize::from(value)] = Link(id, 0);
+				results.push(Link(id, 1));
+				(results, Link(id, 2))
+			});
+			if !is_read {
+				return vec![Link(id, value)];
+			}
+			let matcher = Match::create(vec![Link(id, value)], Link(id, count), |parent, count| {
+				let given = [Term::Constant(5), Term::Argument(0)];
+				given.map(|given| Branch::create(parent.clone(), count, |nodes, arguments| vec![given.add(nodes, arguments, count)])).to_vec()
+			});
+			matcher.lock().is_on_path = is_on_path;
+			nodes.push(Node::Match(matcher));
+			vec![Link(u32::try_from(nodes.len()).unwrap() - 1, 0)]
+		});
+		prop_assert!(settles(&function));
 	}
 
 	/// A loop goes on where every test holds, and gives what the first that does not has for it. That is made in

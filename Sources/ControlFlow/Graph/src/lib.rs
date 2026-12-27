@@ -20,6 +20,7 @@ pub mod instruction;
 /// A directed graph of basic blocks containing instructions.
 /// After restructuring, branches are diamonds and loops are tail-controlled.
 /// Removing back edges then leaves the blocks in topological order.
+#[derive(Clone)]
 pub struct ControlFlowGraph {
 	/// The instructions stored across all basic blocks.
 	pub instructions: Vec<Instruction>,

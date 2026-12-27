@@ -123,6 +123,28 @@ impl End {
 		(output, self.origin(body, self.depth(), link))
 	}
 
+	/// Whether two values are the same in a round that ends here: they are made at one place, or one is the
+	/// constant that a match on the other has for the branch taken.
+	fn is_same(&self, body: &Repeat, value: Origin, other: Origin) -> bool {
+		value == other || self.constant(body, value).is_some_and(|constant| self.taken(body, other) == Some(constant))
+	}
+
+	fn constant(&self, body: &Repeat, value: Origin) -> Option<i32> {
+		self.read(body, value.depth, |nodes| match nodes[index(value.link.0)] {
+			Node::Path(None) => None,
+			_ => constant_at(nodes, value.link),
+		})
+	}
+
+	/// What a value is by the branch that a match on it takes on the way here.
+	fn taken(&self, body: &Repeat, value: Origin) -> Option<i32> {
+		self.steps.iter().enumerate().find_map(|(depth, step)| {
+			let condition = step.matcher.lock().condition;
+
+			(self.origin(body, depth, condition) == value).then(|| i32::try_from(step.branch).unwrap())
+		})
+	}
+
 	/// Whether these outputs of the branch are results of the loop, and nothing in the loop reads them.
 	fn only_leave(&self, body: &Repeat, mut outputs: HashSet<u16>) -> bool {
 		(0..self.depth()).rev().all(|depth| {
@@ -463,8 +485,10 @@ fn movable(body: &Repeat, end: &End, going_on: &[&End], carried: &Carried, sever
 		let (Some(output), origin) = end.given(body, port) else {
 			continue;
 		};
-		let is_carried = origin.depth == 0
-			&& (origin.link == Link(Repeat::ARGUMENTS_ID, port) || going_on_with(body, going_on, port) == Some(origin.link));
+		let is_carried = [Some(Link(Repeat::ARGUMENTS_ID, port)), going_on_with(body, going_on, port)]
+			.into_iter()
+			.flatten()
+			.any(|link| end.is_same(body, origin, end.origin(body, 0, link)));
 		let is_kept = carried.states[usize::from(port)] || several && carried.paths[usize::from(port)];
 
 		if is_carried || is_kept {
