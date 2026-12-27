@@ -52,8 +52,11 @@ use super::{
 	memory_chain::live_nodes,
 };
 use crate::{
-	analysis::interpret::{argument_count, order},
-	motion::chosen_match_mover::decided::{Decision, Decisions, Later},
+	analysis::{
+		interpret::{argument_count, order},
+		work::is_test,
+	},
+	motion::chosen_match_mover::decided::{Decision, Decisions, Later, Numbers},
 	normalize::identity,
 };
 
@@ -434,6 +437,11 @@ impl Classes {
 			_ => Definition::Other,
 		};
 		let bits = known_bits::operation(operation, port, |link| self.get(link.0).bits);
+		if let (Definition::Compare(..) | Definition::Logic(..), Some(value)) = (definition, bits.value()) {
+			let class = self.of(&Node::I32(value.cast_signed()), 0);
+			self.by_signature.insert(signature, class);
+			return class;
+		}
 		let mut operands = Vec::new();
 		let mut by_fingerprint = operation.duplicate_operation();
 		by_fingerprint.for_each_mut_outer(|link| {
@@ -1507,13 +1515,19 @@ impl Walk {
 				let inputs: Vec<Link> = inputs.iter().map(given).collect();
 				let condition = later.condition(&inputs, |node| Link(self.classes.of(&node, 0), 0)).0;
 				self.taken.extend(left.condition.map(|condition| (condition, value)));
-				let decision = if let Some(is_taken) = self.decided(condition) {
-					is_decided = true;
-					Decision::Taken(is_taken)
-				} else {
-					let nested = (0..u32::try_from(branch.nodes.len()).unwrap()).find_map(|id| self.decisions(&branch.nodes, id, later, &inputs));
-					is_decided |= nested.is_some();
-					nested.map_or(Decision::Open, Decision::Nested)
+				let taken = self.decided(condition);
+				let mut ids = 0..u32::try_from(branch.nodes.len()).unwrap();
+				let nested = if taken.is_none() { ids.find_map(|id| self.decisions(&branch.nodes, id, later, &inputs)) } else { None };
+				is_decided |= taken.is_some() || nested.is_some();
+				let decision = match (taken, nested) {
+					(_, Some(nested)) => Decision::Nested(nested),
+					(Some(taken), None) => Decision::Taken(taken, self.known(later.arguments(&inputs))),
+					(None, None) => Decision::Open([0, 1].map(|value| {
+						self.taken.push((condition, value));
+						let known = self.known(later.arguments(&inputs));
+						self.taken.pop();
+						known
+					})),
 				};
 				if left.condition.is_some() {
 					self.taken.pop();
@@ -1522,6 +1536,18 @@ impl Walk {
 			})
 			.collect();
 		is_decided.then_some(Decisions { id, branches })
+	}
+
+	/// The number that each value is in the branches that the walk is in, if they decide it.
+	fn known(&self, values: &[Link]) -> Numbers {
+		let number = |&Link(class, _): &Link| {
+			let Table { condition, numbers } = self.classes.table(class)?;
+			let Some(condition) = condition else {
+				return Some(numbers[0]);
+			};
+			self.decided(condition).map(|value| numbers[usize::from(value)])
+		};
+		values.iter().map(number).collect()
 	}
 
 	/// What a Boolean is in the branches that the walk is in, if they decide it.
@@ -1655,8 +1681,9 @@ impl Walk {
 		let class = outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)];
 		match self.classes.get(class).definition {
 			Definition::Constant(value) => {
-				let is_output = matches!(nodes[usize::try_from(link.0).unwrap()], Node::Match(_) | Node::Repeat(_));
-				return is_output.then_some(Replacement::Constant(value));
+				let node = &nodes[usize::try_from(link.0).unwrap()];
+				let is_computed = matches!(node, Node::Match(_) | Node::Repeat(_)) || is_test(node);
+				return is_computed.then_some(Replacement::Constant(value));
 			}
 			Definition::Path(_) => return None,
 			_ => {}

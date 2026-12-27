@@ -578,6 +578,13 @@ fn several_ways_out() -> impl Strategy<Value = SeveralWaysOut> {
 		.prop_map(|(start, ways, test, rounds, is_on_path)| SeveralWaysOut { start, ways, again: before_round(rounds, test), is_on_path })
 }
 
+/// Adds what `after` gives of the arguments and of `value`.
+fn after_value(nodes: &mut Vec<Node>, arguments: u32, value: Link, after: &Term) -> Link {
+	let values: Vec<_> = (0..ARGUMENTS).map(|port| Link(arguments, port)).chain([value]).collect();
+	let passed = add_passed(nodes, &values);
+	after.add(nodes, passed, ARGUMENTS + 1)
+}
+
 /// Adds a node whose ports are `values`, to add terms of them.
 fn add_passed(nodes: &mut Vec<Node>, values: &[Link]) -> u32 {
 	let id = u32::try_from(nodes.len()).unwrap();
@@ -784,6 +791,77 @@ proptest! {
 			let number = Node::add_i32_into(nodes, offset + 1);
 			let is_chosen = CompareOperation::add_into(nodes, Link(id, 1), number, Type::I32, CompareOperator::Equal);
 			vec![if is_inside { Link(id, 0) } else { add_after(nodes, passed, Link(id, 0), is_chosen) }]
+		});
+		let [inside, outside] = [true, false].map(|is_inside| {
+			let function = build(is_inside);
+			run(&function, usize::MAX);
+			term(&function)
+		});
+		prop_assert_eq!(inside, outside);
+	}
+
+	/// The first match gives the number of one of three ways, two of them from one branch. What comes after
+	/// is a chain of tests of the number, whose last arm works. The other form works in the first match.
+	#[test]
+	fn a_chain_of_tests_of_the_way_taken_is_part_of_the_match_that_took_it(
+		tests in prop::array::uniform2(comparison_with(ARGUMENTS, constant().boxed())), before in prop::array::uniform2(work(ARGUMENTS)),
+		after in work(ARGUMENTS + 1), way in 0..3
+	) {
+		let [test, chooses] = tests;
+		let build = |is_inside: bool| Function::create(ARGUMENTS, |nodes, passed| {
+			let add_after = |nodes: &mut Vec<Node>, arguments: u32, value: Link| {
+				let given: Vec<_> = (0..ARGUMENTS).map(|port| Link(arguments, port)).chain([value]).collect();
+				(given, |nodes: &mut Vec<Node>, arguments: u32| vec![after.add(nodes, arguments, ARGUMENTS + 1)])
+			};
+			let is_way = |nodes: &mut Vec<Node>, number: Link, other: i32| {
+				let other = Node::add_i32_into(nodes, other);
+				CompareOperation::add_into(nodes, number, other, Type::I32, CompareOperator::Equal)
+			};
+			// The ways are 0, and 1 or 2 where the test holds.
+			let condition = test.add(nodes, passed, ARGUMENTS);
+			let id = Match::add_if_into(
+				nodes,
+				(0..ARGUMENTS).map(|port| Link(passed, port)).collect(),
+				condition,
+				|nodes, arguments| {
+					let value = before[0].add(nodes, arguments, ARGUMENTS);
+					let value = if is_inside && way == 0 { after_value(nodes, arguments, value, &after) } else { value };
+					vec![value, Node::add_i32_into(nodes, 0)]
+				},
+				|nodes, arguments| {
+					let value = before[1].add(nodes, arguments, ARGUMENTS);
+					let chosen = chooses.add(nodes, arguments, ARGUMENTS);
+					let one = Node::add_i32_into(nodes, 1);
+					let number = BinaryOperation::add_into(nodes, chosen, one, Type::I32, BinaryOperator::Add);
+					let value = if is_inside && way != 0 {
+						let is_taken = is_way(nodes, number, way);
+						let (given, work) = add_after(nodes, arguments, value);
+						Link(Match::add_if_into(nodes, given, is_taken, |_, arguments| vec![Link(arguments, ARGUMENTS)], work), 0)
+					} else {
+						value
+					};
+					vec![value, number]
+				},
+			);
+			if is_inside {
+				return vec![Link(id, 0)];
+			}
+			let [first, second] = [(way + 1) % 3, (way + 2) % 3];
+			let is_first = is_way(nodes, Link(id, 1), first);
+			let (mut given, work) = add_after(nodes, passed, Link(id, 0));
+			given.push(Link(id, 1));
+			let chain = Match::add_if_into(
+				nodes,
+				given,
+				is_first,
+				|nodes, arguments| {
+					let is_second = is_way(nodes, Link(arguments, ARGUMENTS + 1), second);
+					let given = (0..=ARGUMENTS).map(|port| Link(arguments, port)).collect();
+					vec![Link(Match::add_if_into(nodes, given, is_second, work, |_, arguments| vec![Link(arguments, ARGUMENTS)]), 0)]
+				},
+				|_, arguments| vec![Link(arguments, ARGUMENTS)],
+			);
+			vec![Link(chain, 0)]
 		});
 		let [inside, outside] = [true, false].map(|is_inside| {
 			let function = build(is_inside);
