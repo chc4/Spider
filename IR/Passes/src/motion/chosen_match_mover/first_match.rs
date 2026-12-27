@@ -217,14 +217,12 @@ fn run_on(nodes: &mut Vec<Node>, later: &Arc<Mutex<Match>>) -> Option<Simplified
 	None
 }
 
-/// Moves one match that a branch of another begins with.
-pub fn run(nodes: &mut Vec<Node>) -> Option<Simplified> {
-	(0..nodes.len()).find_map(|id| {
-		let Node::Match(later) = &nodes[id] else {
-			return None;
-		};
-		let later = Arc::clone(later);
+/// Moves one match that a branch of the match `id` begins with.
+pub fn run(nodes: &mut Vec<Node>, id: usize) -> Option<Simplified> {
+	let Node::Match(later) = &nodes[id] else {
+		return None;
+	};
+	let later = Arc::clone(later);
 
-		run_on(nodes, &later)
-	})
+	run_on(nodes, &later)
 }

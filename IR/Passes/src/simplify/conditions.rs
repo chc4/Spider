@@ -52,6 +52,7 @@ use super::{
 };
 use crate::{
 	analysis::interpret::{argument_count, order},
+	motion::chosen_match_mover::decided::{self, Decision, Decisions},
 	normalize::identity,
 };
 
@@ -1277,6 +1278,12 @@ struct Walk {
 	paths_taken: Vec<(Class, u16)>,
 	/// The values that conditions of the region are written with and that it is not given.
 	missing: Vec<Class>,
+	/// The condition of each match on an integer that the walk has left. Holding the match keeps its
+	/// address its own.
+	tested: HashMap<*const Mutex<Match>, (Arc<Mutex<Match>>, Class)>,
+	/// Whether matches may move by what their conditions mean. Only regions whose nodes are in order can
+	/// be copied, and `tested` is of the graph as the walk found it, so none does after another change.
+	moves_matches: bool,
 }
 
 impl Walk {
@@ -1368,6 +1375,11 @@ impl Walk {
 					if is_changed {
 						simplified.matches.push(Arc::clone(region));
 					}
+					let matcher = region.lock();
+					if !matcher.is_on_path {
+						self.tested.insert(Arc::as_ptr(region), (Arc::clone(region), class(matcher.condition)));
+					}
+					drop(matcher);
 					let mut results = self.classes.region_outputs(node, &sources, class);
 					for (result, sources) in results.iter_mut().zip(&sources) {
 						let is_boolean = sources[1..].iter().all(|&source| self.classes.is_boolean(source));
@@ -1413,8 +1425,72 @@ impl Walk {
 			}
 			outputs[id] = results;
 		}
+		if self.moves_matches
+			&& let Some(moved) = self.move_match(nodes)
+		{
+			simplified.matches.extend(moved.matches);
+			simplified.changed = true;
+			self.moves_matches = false;
+			return (simplified, results_of_region);
+		}
 		simplified.changed = self.rewrite(nodes, &outputs, &links) || !simplified.matches.is_empty() || !simplified.repeats.is_empty();
+		self.moves_matches &= !simplified.changed;
 		(simplified, results_of_region)
+	}
+
+	/// Moves a match that an earlier one decides, and gives the matches that changed.
+	fn move_match(&mut self, nodes: &mut Vec<Node>) -> Option<Simplified> {
+		(0..nodes.len()).find_map(|id| {
+			let condition = self.tested_by(&nodes[id])?;
+			let Node::Match(matcher) = &nodes[id] else { unreachable!("only a match has a condition here") };
+			if matcher.lock().branches.len() != 2 || !self.classes.is_boolean(condition) || self.classes.constant(condition).is_some() {
+				return None;
+			}
+			(0..u32::try_from(nodes.len()).unwrap()).filter(|&earlier| usize::try_from(earlier).unwrap() != id).find_map(|earlier| {
+				if !decided::is_after(nodes, id, earlier) {
+					return None;
+				}
+				let decisions = self.decisions(nodes, earlier, condition)?;
+				decided::run(nodes, id, &decisions)
+			})
+		})
+	}
+
+	fn tested_by(&self, node: &Node) -> Option<Class> {
+		let Node::Match(matcher) = node else {
+			return None;
+		};
+		self.tested.get(&Arc::as_ptr(matcher)).map(|&(_, condition)| condition)
+	}
+
+	/// What the branches of the match `id` say of `condition`, if any decides it.
+	fn decisions(&mut self, nodes: &[Node], id: u32, condition: Class) -> Option<Decisions> {
+		let node = &nodes[usize::try_from(id).unwrap()];
+		let Node::Match(matcher) = node else {
+			return None;
+		};
+		let tested = self.tested_by(node);
+		let mut is_decided = false;
+		let branches = (0..)
+			.zip(&matcher.lock().branches)
+			.map(|(value, branch)| {
+				let branch = branch.lock();
+				self.taken.extend(tested.map(|tested| (tested, value)));
+				let decision = if let Some(Expression::Constant(taken)) = self.expression(condition) {
+					is_decided = true;
+					Decision::Taken(taken)
+				} else {
+					let nested = (0..u32::try_from(branch.nodes.len()).unwrap()).find_map(|id| self.decisions(&branch.nodes, id, condition));
+					is_decided |= nested.is_some();
+					nested.map_or(Decision::Open, Decision::Nested)
+				};
+				if tested.is_some() {
+					self.taken.pop();
+				}
+				decision
+			})
+			.collect();
+		is_decided.then_some(Decisions { id, branches })
 	}
 
 	/// Whether a branch changed, and the classes that decide each output: the condition's and the
@@ -1747,11 +1823,20 @@ fn choice_between(condition: Link, numbers: [u32; 2]) -> Arc<Mutex<Match>> {
 /// Applies the rewrites to a function's region and to the regions nested in it, except its functions,
 /// whose bodies run when they are called and not in the branch that makes them. Any other region is
 /// left to the walk of its function, which sees every branch taken to it.
-pub fn simplify(region: &mut Region) -> Simplified {
+///
+/// Where `moves_matches`, a match also moves into the branches of an earlier one that decide it.
+pub fn simplify(region: &mut Region, moves_matches: bool) -> Simplified {
 	if !matches!(region, Region::Function(_)) {
 		return Simplified::default();
 	}
-	let mut walk = Walk { classes: Classes::default(), taken: Vec::new(), paths_taken: Vec::new(), missing: Vec::new() };
+	let mut walk = Walk {
+		classes: Classes::default(),
+		taken: Vec::new(),
+		paths_taken: Vec::new(),
+		missing: Vec::new(),
+		tested: HashMap::new(),
+		moves_matches,
+	};
 	let arguments = walk.classes.arguments(u16::try_from(argument_count(region.nodes())).unwrap());
 	walk.region(region.nodes_mut(), &arguments).0
 }

@@ -597,7 +597,7 @@ proptest! {
 	fn the_passes_settle(program in program()) {
 		let function = after_passes(&program);
 		let before = term(&function);
-		let changed = conditions::simplify(&mut Region::Function(Mutex::lock_arc(&function))).changed;
+		let changed = conditions::simplify(&mut Region::Function(Mutex::lock_arc(&function)), true).changed;
 		prop_assert!(!changed, "{:?} becomes {:?}", before, term(&function));
 	}
 
@@ -679,6 +679,74 @@ proptest! {
 		prop_assert_eq!(term(&jumps), optimized(&whole));
 	}
 
+	/// The other form tests again, after the tests in a row, whether one of them held.
+	#[test]
+	fn a_match_on_what_tests_before_it_decide_is_part_of_them(
+		tests in prop::collection::vec(comparison_with(ARGUMENTS, constant().boxed()), 2..4), shared in work(ARGUMENTS), otherwise in work(ARGUMENTS),
+		choices in prop::collection::vec(0..6_u8, 32)
+	) {
+		let any = |lhs, rhs| Term::Binary(BinaryOperator::Or, Box::new(lhs), Box::new(rhs));
+		let one = tests.iter().cloned().reduce(any).unwrap();
+		let whole = Term::Select(Box::new(one.clone()), vec![otherwise.clone(), shared.clone()]);
+		let again = respelled(&one, &mut choices.into_iter().chain(std::iter::repeat(5)));
+		let twice = Function::create(ARGUMENTS, |nodes, arguments| {
+			let first = add_tests_in_a_row(nodes, arguments, &tests, &otherwise);
+			let condition = again.add(nodes, arguments, ARGUMENTS);
+			let passed = (0..ARGUMENTS).map(|port| Link(arguments, port)).chain([Link(first, 0)]).collect();
+			let second = Match::add_if_into(
+				nodes,
+				passed,
+				condition,
+				|_, arguments| vec![Link(arguments, ARGUMENTS)],
+				|nodes, arguments| vec![shared.add(nodes, arguments, ARGUMENTS + 1)],
+			);
+			vec![Link(second, 0)]
+		});
+		run(&twice, usize::MAX);
+		prop_assert_eq!(term(&twice), optimized(&whole));
+	}
+
+	/// The second match works only where the first one's test held and another one does.
+	#[test]
+	fn a_match_that_one_branch_before_it_leaves_open_is_in_that_branch(
+		tests in prop::array::uniform2(comparison_with(ARGUMENTS, constant().boxed())), before in prop::array::uniform2(work(ARGUMENTS)), after in work(ARGUMENTS + 1)
+	) {
+		let [first, second] = tests;
+		let build = |is_inside: bool| Function::create(ARGUMENTS, |nodes, passed| {
+			let add_second = |nodes: &mut Vec<Node>, arguments: u32, value: Link, test: &Term| {
+				let condition = test.add(nodes, arguments, ARGUMENTS);
+				let given = (0..ARGUMENTS).map(|port| Link(arguments, port)).chain([value]).collect();
+				let id = Match::add_if_into(
+					nodes,
+					given,
+					condition,
+					|_, arguments| vec![Link(arguments, ARGUMENTS)],
+					|nodes, arguments| vec![after.add(nodes, arguments, ARGUMENTS + 1)],
+				);
+				Link(id, 0)
+			};
+			let condition = first.add(nodes, passed, ARGUMENTS);
+			let id = Match::add_if_into(
+				nodes,
+				(0..ARGUMENTS).map(|port| Link(passed, port)).collect(),
+				condition,
+				|nodes, arguments| vec![before[0].add(nodes, arguments, ARGUMENTS)],
+				|nodes, arguments| {
+					let value = before[1].add(nodes, arguments, ARGUMENTS);
+					vec![if is_inside { add_second(nodes, arguments, value, &second) } else { value }]
+				},
+			);
+			let both = Term::Binary(BinaryOperator::And, Box::new(first.clone()), Box::new(second.clone()));
+			vec![if is_inside { Link(id, 0) } else { add_second(nodes, passed, Link(id, 0), &both) }]
+		});
+		let [inside, outside] = [true, false].map(|is_inside| {
+			let function = build(is_inside);
+			run(&function, usize::MAX);
+			term(&function)
+		});
+		prop_assert_eq!(inside, outside);
+	}
+
 	/// Two ways lead to one arm, and only one of them has to test whether to work first.
 	#[test]
 	fn a_test_that_an_arm_begins_with_goes_where_it_is_open(
@@ -722,6 +790,31 @@ proptest! {
 			term(&program)
 		});
 		prop_assert_eq!(in_arm, in_front);
+	}
+
+	#[test]
+	fn a_match_is_given_a_value_once(test in condition(ARGUMENTS), arms in prop::array::uniform2(work(ARGUMENTS)), choices in prop::collection::vec(any::<bool>(), 8)) {
+		let mut choices = choices.into_iter().chain(std::iter::repeat(false));
+		let arms = arms.map(|arm| arm.reading_either(ARGUMENTS, &mut choices));
+		let function = Function::create(ARGUMENTS, |nodes, passed| {
+			let condition = test.add(nodes, passed, ARGUMENTS);
+			let given = (0..2 * ARGUMENTS).map(|port| Link(passed, port % ARGUMENTS)).collect();
+			let matcher = Match::create(given, condition, |parent, count| {
+				let arm = |arm: &Term| Branch::create(parent.clone(), count, |nodes, arguments| vec![arm.add(nodes, arguments, count)]);
+				arms.iter().map(arm).collect()
+			});
+			nodes.push(Node::Match(matcher));
+			vec![Link(u32::try_from(nodes.len()).unwrap() - 1, 0)]
+		});
+		run(&function, usize::MAX);
+		region_driver::run_function(&function, &mut |mut region| {
+			for node in region.nodes_mut() {
+				if let Node::Match(matcher) = node {
+					let given = matcher.lock().arguments.clone();
+					assert!((1..given.len()).all(|port| !given[..port].contains(&given[port])), "{given:?}");
+				}
+			}
+		});
 	}
 
 	#[test]

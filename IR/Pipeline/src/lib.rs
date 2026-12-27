@@ -141,7 +141,7 @@ impl Optimizer {
 			nested(move_loop_exits(region.nodes_mut()))
 		});
 		pass!(optimizations.move_invariant_ports, "invariant-port-mover", |this, region| {
-			this.invariant_port_mover.run(region.nodes_mut())
+			nested(this.invariant_port_mover.run(region.nodes_mut()))
 		});
 		pass!(true, "dead-port-eliminator", |this, region| {
 			this.dead_port_eliminator.run(region.nodes_mut())
@@ -165,7 +165,7 @@ impl Optimizer {
 			nested(memory_chain::forward_loads_out_of_regions(region.nodes_mut()))
 		});
 		pass!(optimizations.canonicalize_conditions, "conditions", |_, region| {
-			nested(conditions::simplify(region))
+			nested(conditions::simplify(region, optimizations.move_chosen_match))
 		});
 		pass!(optimizations.number_paths, "number-paths", |_, region| {
 			nested(path_numbering::number(region))

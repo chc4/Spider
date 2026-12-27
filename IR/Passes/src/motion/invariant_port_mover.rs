@@ -11,11 +11,11 @@ use set::Set;
 
 use ir_graph::{
 	Link, Node, Shape,
-	region::{Match, Repeat},
+	region::{Branch, Match, Repeat},
 	tracer,
 };
 
-use crate::analysis::congruence::Values;
+use crate::{analysis::congruence::Values, simplify::known_bits::Simplified};
 
 /// Moves invariant ports out of control flow regions.
 pub struct InvariantPortMover {
@@ -23,14 +23,14 @@ pub struct InvariantPortMover {
 	visited: Set,
 }
 
-/// Makes the body of a loop read the carry `first[port]` in place of each carry `port`. Returns whether it
-/// read any other.
-fn merge_carries(repeat: &mut Repeat, first: &[u16]) -> bool {
+/// Makes a region whose node `arguments` is its arguments read the one at `first[port]` in place of each at
+/// `port`. Returns whether it read any other.
+fn merge_arguments(nodes: &mut [Node], arguments: u32, first: &[u16]) -> bool {
 	let mut changed = false;
 
-	for node in &mut repeat.nodes {
+	for node in nodes {
 		node.for_each_mut_outer(|link| {
-			if link.0 == Repeat::ARGUMENTS_ID && first[usize::from(link.1)] != link.1 {
+			if link.0 == arguments && first[usize::from(link.1)] != link.1 {
 				link.1 = first[usize::from(link.1)];
 				changed = true;
 			}
@@ -79,8 +79,14 @@ impl InvariantPortMover {
 		self.replacements.get(&link).copied().unwrap_or(link)
 	}
 
-	fn collect_match_replacements(&mut self, values: &Values, identifier: u32, match_region: &Arc<Mutex<Match>>) {
+	fn collect_match_replacements(&mut self, values: &Values, identifier: u32, match_region: &Arc<Mutex<Match>>) -> bool {
 		let guard = match_region.lock();
+		let first = values.first_ports(&guard.arguments);
+		let mut changed = false;
+
+		for branch in &guard.branches {
+			changed |= merge_arguments(&mut branch.lock().nodes, Branch::ARGUMENTS_ID, &first);
+		}
 
 		for port in 0..guard.result_count() {
 			if let Some(origin) = tracer::trace_match(&guard, port) {
@@ -95,6 +101,8 @@ impl InvariantPortMover {
 				}
 			}
 		}
+
+		changed
 	}
 
 	fn collect_repeat_replacements(
@@ -118,17 +126,17 @@ impl InvariantPortMover {
 				.insert(Link(identifier, port), self.resolve_replacement(origin));
 
 			let replacement = Link(0, canonical_port);
-			let source = &mut guard.results_mut().sources[usize::from(port)];
+			let source = guard.results().sources[usize::from(port)];
 
-			if *source != replacement {
-				*source = replacement;
+			if tracer::identity_source(&guard.nodes, source) != replacement {
+				guard.results_mut().sources[usize::from(port)] = replacement;
 				changed = true;
 			}
 		}
 
 		let (carries, inner) = values.of_loop(&guard);
 
-		changed |= merge_carries(&mut guard, &carries);
+		changed |= merge_arguments(&mut guard.nodes, Repeat::ARGUMENTS_ID, &carries);
 
 		for (port, holder) in (0_u16..).zip(output_holders(&guard, &inner)) {
 			if holder != port {
@@ -141,9 +149,10 @@ impl InvariantPortMover {
 		changed
 	}
 
-	fn collect_replacements(&mut self, nodes: &[Node]) -> bool {
+	/// Finds what to use for each port, and changes what the nested regions read. Gives the changed ones.
+	fn collect_replacements(&mut self, nodes: &[Node]) -> Simplified {
 		let values = Values::of(nodes, &[]);
-		let mut changed = false;
+		let mut simplified = Simplified::default();
 
 		self.replacements.clear();
 
@@ -156,15 +165,19 @@ impl InvariantPortMover {
 				| Shape::BranchResults(_)
 				| Shape::RepeatResults(_) => {}
 				Shape::Match(match_region) => {
-					self.collect_match_replacements(&values, identifier, match_region);
+					if self.collect_match_replacements(&values, identifier, match_region) {
+						simplified.matches.push(Arc::clone(match_region));
+					}
 				}
 				Shape::Repeat(repeat_region) => {
-					changed |= self.collect_repeat_replacements(&values, identifier, repeat_region);
+					if self.collect_repeat_replacements(&values, identifier, repeat_region) {
+						simplified.repeats.push(Arc::clone(repeat_region));
+					}
 				}
 			}
 		}
 
-		changed
+		simplified
 	}
 
 	fn apply_replacement(&self, link: &mut Link) -> bool {
@@ -188,12 +201,14 @@ impl InvariantPortMover {
 		changed
 	}
 
-	/// Run invariant port motion on the region, reporting whether any link changed.
-	#[must_use = "propagate whether this pass changed the graph"]
-	pub fn run(&mut self, nodes: &mut [Node]) -> bool {
-		let nested_regions_changed = self.collect_replacements(nodes);
+	/// Runs invariant port motion on the region.
+	pub fn run(&mut self, nodes: &mut [Node]) -> Simplified {
+		let mut simplified = self.collect_replacements(nodes);
+		let is_replaced = self.apply_replacements(nodes);
 
-		self.apply_replacements(nodes) || nested_regions_changed
+		simplified.changed = is_replaced || !simplified.matches.is_empty() || !simplified.repeats.is_empty();
+
+		simplified
 	}
 }
 

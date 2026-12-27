@@ -4,6 +4,7 @@
 //! later match can run from. A place that gives a path, or a constant that the condition tests, runs
 //! the branch that it decides. One place can leave the condition open, and keeps the match. Two matches
 //! on one condition are the plainest case: each branch of the first decides the same one of the second.
+//! `decided` does the same where only what the conditions mean tells which branch is taken.
 //!
 //! Work is never copied, so a match stays where it is when several places take a branch that does
 //! work. It also stays when a value that it uses is made from the outputs of the earlier match. When no
@@ -35,6 +36,7 @@ use crate::{
 	},
 };
 
+pub(crate) mod decided;
 mod first_match;
 mod place_work;
 
@@ -459,65 +461,64 @@ fn deciding(
 	})
 }
 
-/// Moves work into one match from the places that it runs from.
-fn move_work(nodes: &mut Vec<Node>) -> Simplified {
-	for id in 0..nodes.len() {
-		let Node::Match(matcher) = &nodes[id] else {
-			continue;
-		};
-		// The match itself is changed in place.
-		let shape = {
-			let matcher = matcher.lock();
+/// Moves work into the match `id` from the places that it runs from.
+fn move_work(nodes: &mut Vec<Node>, id: usize) -> Option<Simplified> {
+	let Node::Match(matcher) = &nodes[id] else {
+		return None;
+	};
+	// The match itself is changed in place.
+	let shape = {
+		let matcher = matcher.lock();
 
-			Match {
-				arguments: matcher.arguments.clone(),
-				condition: matcher.condition,
-				is_on_path: matcher.is_on_path,
-				branches: matcher.branches.clone(),
-			}
-		};
-		let mut inputs = shape.arguments.clone();
-		let condition = Condition::of(nodes, shape.condition, &mut inputs);
-		let moved = Moved { matcher: &shape, condition };
-
-		if let Some(moved) = place_work::run(nodes, id, &moved, &inputs) {
-			return moved;
+		Match {
+			arguments: matcher.arguments.clone(),
+			condition: matcher.condition,
+			is_on_path: matcher.is_on_path,
+			branches: matcher.branches.clone(),
 		}
-	}
+	};
+	let mut inputs = shape.arguments.clone();
+	let condition = Condition::of(nodes, shape.condition, &mut inputs);
+	let moved = Moved { matcher: &shape, condition };
 
-	Simplified::default()
+	place_work::run(nodes, id, &moved, &inputs)
+}
+
+/// Moves the match `id` into an earlier one.
+fn move_match(nodes: &mut Vec<Node>, id: usize) -> Option<Simplified> {
+	let Node::Match(matcher) = &nodes[id] else {
+		return None;
+	};
+	let matcher = Arc::clone(matcher);
+	let matcher = matcher.lock();
+	let (earlier, sources) = if let Some(earlier) = on_same_condition(nodes, id, &matcher) {
+		let sources = earlier.extend(nodes, &matcher.arguments, |taken, nodes, arguments| {
+			copy_branch(nodes, &matcher.branches[taken], arguments)
+		});
+
+		(earlier, sources)
+	} else {
+		let mut inputs = matcher.arguments.clone();
+		let condition = Condition::of(nodes, matcher.condition, &mut inputs);
+		let moved = Moved { matcher: &matcher, condition };
+		let earlier = deciding(nodes, &moved, &inputs, |_| true)?;
+		let sources = earlier.extend(nodes, &inputs, |_, nodes, inputs| moved.put(nodes, inputs));
+
+		(earlier, sources)
+	};
+
+	nodes[id] = Node::Identity(Identity { sources: sources.into_iter().collect() });
+
+	Some(Simplified { changed: true, matches: alloc::vec![earlier.matcher], repeats: Vec::new() })
 }
 
 /// Moves one match, since the regions that it goes into must be put in order before the next.
 pub fn run(nodes: &mut Vec<Node>) -> Simplified {
-	for id in 0..nodes.len() {
-		let Node::Match(matcher) = &nodes[id] else {
-			continue;
-		};
-		let matcher = Arc::clone(matcher);
-		let matcher = matcher.lock();
-		let (earlier, sources) = if let Some(earlier) = on_same_condition(nodes, id, &matcher) {
-			let sources = earlier.extend(nodes, &matcher.arguments, |taken, nodes, arguments| {
-				copy_branch(nodes, &matcher.branches[taken], arguments)
-			});
+	let ids = 0..nodes.len();
 
-			(earlier, sources)
-		} else {
-			let mut inputs = matcher.arguments.clone();
-			let condition = Condition::of(nodes, matcher.condition, &mut inputs);
-			let moved = Moved { matcher: &matcher, condition };
-			let Some(earlier) = deciding(nodes, &moved, &inputs, |_| true) else {
-				continue;
-			};
-			let sources = earlier.extend(nodes, &inputs, |_, nodes, inputs| moved.put(nodes, inputs));
-
-			(earlier, sources)
-		};
-
-		nodes[id] = Node::Identity(Identity { sources: sources.into_iter().collect() });
-
-		return Simplified { changed: true, matches: alloc::vec![earlier.matcher], repeats: Vec::new() };
-	}
-
-	first_match::run(nodes).unwrap_or_else(|| move_work(nodes))
+	ids.clone()
+		.find_map(|id| move_match(nodes, id))
+		.or_else(|| ids.clone().find_map(|id| first_match::run(nodes, id)))
+		.or_else(|| ids.clone().find_map(|id| move_work(nodes, id)))
+		.unwrap_or_default()
 }
