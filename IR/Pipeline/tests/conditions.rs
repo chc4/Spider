@@ -647,6 +647,14 @@ proptest! {
 		prop_assert_eq!(optimized(&choice(&condition, [&first, &other])), optimized(&choice(&opposite(&condition), [&other, &first])));
 	}
 
+	#[test]
+	fn a_choice_of_two_numbers_is_that_of_the_opposite_condition(condition in condition(ARGUMENTS), numbers in prop::array::uniform2(-9..9_i32), choices in prop::collection::vec(0..6_u8, 32)) {
+		let choice = |condition: &Term, numbers: [i32; 2]| Term::Select(Box::new(condition.clone()), numbers.map(Term::Constant).to_vec());
+		let [first, other] = numbers;
+		let opposite = respelled(&opposite(&condition), &mut choices.into_iter().chain(std::iter::repeat(5)));
+		prop_assert_eq!(optimized(&choice(&condition, [first, other])), optimized(&choice(&opposite, [other, first])));
+	}
+
 	/// The other form chooses a path by tests in a row, and works where they all fail, before a match on
 	/// the path. The tests are against constants, since the passes do not relate `a < b` to `b < a`.
 	#[test]

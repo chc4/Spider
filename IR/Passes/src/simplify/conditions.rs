@@ -19,7 +19,10 @@
 //! they are computed in. A region is optimized before the match around it, so only a walk down from
 //! that match can tell what holds in it.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{
+	collections::BTreeMap,
+	sync::{Arc, Weak},
+};
 use core::{
 	cell::RefCell,
 	hash::{Hash, Hasher},
@@ -36,13 +39,14 @@ use ir_graph::{
 		LoadType,
 		integer::{BinaryOperation, BinaryOperator, CompareOperation, CompareOperator, Type},
 	},
-	region::{Match, Repeat},
+	region::{Branch, Match, Repeat},
 	tracer::identity_source,
 };
 use parking_lot::Mutex;
 
 use super::{
 	common_node_eliminator::Signature,
+	control_folder::constant_at,
 	known_bits::{self, Bits, Simplified},
 	memory_chain::live_nodes,
 };
@@ -83,6 +87,21 @@ enum Truth {
 	/// Nothing reads the path, so it is either.
 	Any,
 	Is(Class),
+}
+
+/// A value that is one of two numbers.
+#[derive(Clone, Copy)]
+struct Table {
+	/// A Boolean, or `None` when both numbers are the same.
+	condition: Option<Class>,
+	/// The number where the condition is 0, and where it is 1.
+	numbers: [u32; 2],
+}
+
+impl Table {
+	const fn constant(number: u32) -> Self {
+		Self { condition: None, numbers: [number; 2] }
+	}
 }
 
 /// A value that conditions test, ordered by what it is and not by when a walk reaches it, so that the
@@ -134,6 +153,8 @@ struct Classes {
 	by_signature: HashMap<(Signature, u16), Class>,
 	/// The outputs of matches and loops that are path 0 or path 1.
 	truths: HashMap<Class, Truth>,
+	/// The values that are one of two numbers, but for constants and conditions themselves.
+	tables: HashMap<Class, Table>,
 }
 
 impl Classes {
@@ -198,6 +219,11 @@ impl Classes {
 		self.of(&Node::IntegerBinaryOperation(operation), 0)
 	}
 
+	fn negated(&mut self, condition: Class) -> Class {
+		let one = self.of(&Node::I32(1), 0);
+		self.logic(BinaryOperator::ExclusiveOr, condition, one)
+	}
+
 	fn truth(&mut self, class: Class) -> Option<Truth> {
 		match self.get(class).definition {
 			Definition::Path(None) => Some(Truth::Any),
@@ -220,13 +246,73 @@ impl Classes {
 		let Truth::Is(condition) = self.truth(condition)? else {
 			return None;
 		};
-		let one = self.of(&Node::I32(1), 0);
-		let otherwise = self.logic(BinaryOperator::ExclusiveOr, condition, one);
+		let otherwise = self.negated(condition);
 		let (lhs, rhs) = (
 			self.logic(BinaryOperator::And, condition, on_true),
 			self.logic(BinaryOperator::And, otherwise, on_false),
 		);
 		Some(Truth::Is(self.logic(BinaryOperator::Or, lhs, rhs)))
+	}
+
+	fn table(&self, class: Class) -> Option<Table> {
+		if let Some(number) = self.constant(class) {
+			return Some(Table::constant(number));
+		}
+		if self.is_boolean(class) {
+			return Some(Table { condition: Some(class), numbers: [0, 1] });
+		}
+		self.tables.get(&class).copied()
+	}
+
+	/// What an operation gives when its operands are chosen by one condition.
+	fn computed_table(&self, node: &Node, of: impl Fn(Link) -> Class) -> Option<Table> {
+		let &Node::IntegerBinaryOperation(BinaryOperation { lhs, rhs, kind: Type::I32, .. }) = node else {
+			return None;
+		};
+		let (lhs, rhs) = (self.table(of(lhs))?, self.table(of(rhs))?);
+		let condition = match (lhs.condition, rhs.condition) {
+			(Some(lhs), Some(rhs)) if lhs != rhs => return None,
+			(lhs, rhs) => lhs.or(rhs)?,
+		};
+		let number = |row: usize| {
+			let known = |link| Bits::constant(self.table(of(link)).expect("each operand has a table").numbers[row]);
+			known_bits::operation(node, 0, known).value()
+		};
+		Some(Table { condition: Some(condition), numbers: [number(0)?, number(1)?] })
+	}
+
+	/// What an output of a match is, if the numbers that its branches give are two.
+	fn chosen_table(&mut self, sources: &[Class]) -> Option<Table> {
+		let &[condition, on_false, on_true] = sources else {
+			return None;
+		};
+		let (on_false, on_true) = (self.table(on_false)?, self.table(on_true)?);
+		let first = on_false.numbers[0];
+		let given = || on_false.numbers.into_iter().chain(on_true.numbers);
+		let other = given().find(|&number| number != first)?;
+		if given().any(|number| number != first && number != other) {
+			return None;
+		}
+		let mut is_other = |table: Table| match (table.numbers.map(|number| number == other), table.condition) {
+			([false, true], Some(condition)) => condition,
+			([true, false], Some(condition)) => self.negated(condition),
+			([is_other, _], _) => self.of(&Node::I32(is_other.into()), 0),
+		};
+		let sources = [condition, is_other(on_false), is_other(on_true)];
+		let Truth::Is(condition) = self.chosen_truth(&sources)? else {
+			return None;
+		};
+		Some(Table { condition: Some(condition), numbers: [first, other] })
+	}
+
+	/// Notes that `output`, of a match or a loop, is one of two numbers, if what decides which is there
+	/// outside of the node.
+	fn note_table(&mut self, output: Class, table: Option<Table>, links: &HashMap<Class, Link>) {
+		if let Some(table @ Table { condition: Some(condition), .. }) = table
+			&& Subjects::of(self, condition).classes().all(|class| links.contains_key(&class))
+		{
+			self.tables.insert(output, table);
+		}
 	}
 
 	/// The class of an output of a match or a loop that is `truth` as a Boolean. An integer that is only
@@ -1287,6 +1373,8 @@ impl Walk {
 						let is_boolean = sources[1..].iter().all(|&source| self.classes.is_boolean(source));
 						let truth = self.classes.chosen_truth(sources);
 						*result = self.classes.decided(*result, truth, is_boolean, &links);
+						let table = self.classes.chosen_table(sources);
+						self.classes.note_table(*result, table, &links);
 					}
 					results
 				}
@@ -1301,6 +1389,8 @@ impl Walk {
 						let given = sources[1];
 						let truth = self.truth_after(given, condition);
 						*result = self.classes.decided(*result, truth, self.classes.is_boolean(given), &links);
+						let table = self.table_after(given, condition);
+						self.classes.note_table(*result, table, &links);
 					}
 					results
 				}
@@ -1310,7 +1400,13 @@ impl Walk {
 				}
 				Node::FunctionArguments(_) | Node::BranchArguments(_) | Node::RepeatArguments(_) => arguments.to_vec(),
 				Node::Identity(identity) => identity.sources.iter().map(|&source| class(source)).collect(),
-				_ => self.classes.outputs(node, class),
+				_ => {
+					let results = self.classes.outputs(node, class);
+					if let Some(table) = self.classes.computed_table(node, class) {
+						self.classes.tables.insert(results[0], table);
+					}
+					results
+				}
 			};
 			for (port, &class) in (0..).zip(&results) {
 				links.entry(class).or_insert(Link(u32::try_from(id).unwrap(), port));
@@ -1390,6 +1486,14 @@ impl Walk {
 		Some(expression.map_or(truth, |expression| Truth::Is(self.classes.of_expression(&expression))))
 	}
 
+	/// The same for a value that is one of two numbers.
+	fn table_after(&mut self, value: Class, condition: Class) -> Option<Table> {
+		let Table { condition: chosen, numbers } = self.classes.table(value)?;
+		let Truth::Is(chosen) = self.truth_after(chosen?, condition)? else {
+			return None;
+		};
+		Some(Table { condition: Some(chosen), numbers })
+	}
 
 	/// Whether the body changed, the classes that decide each output, which are the initial value and the
 	/// body's result, and the class of the condition to go on. An argument that every round passes on is the value the loop is given.
@@ -1442,9 +1546,61 @@ impl Walk {
 		if let Some(&(_, path)) = self.paths_taken.iter().find(|&&(condition, _)| condition == class) {
 			return Some(Replacement::Path(path));
 		}
+		if let Some(&table) = self.classes.tables.get(&class) {
+			return self.chosen_number(table, link, nodes, outputs, links);
+		}
 		let expression = self.rewritten(class)?;
 		let is_new = !self.is_written(&expression, link, nodes, outputs);
 		(is_new && self.is_available(&expression, links)).then_some(Replacement::Expression(expression))
+	}
+
+	/// The choice to use for a value that is one of two numbers, or `None` when it stays. It is made by the
+	/// one of the condition and its opposite that is not the negative one.
+	fn chosen_number(&mut self, table: Table, link: Link, nodes: &[Node], outputs: &[Vec<Class>], links: &HashMap<Class, Link>) -> Option<Replacement> {
+		let Table { condition, numbers } = table;
+		if numbers[0] == numbers[1] {
+			return Some(Replacement::Constant(numbers[0]));
+		}
+		let expression = self.expression(condition?)?;
+		if let Expression::Constant(value) = expression {
+			return Some(Replacement::Constant(numbers[usize::from(value)]));
+		}
+		let is_negative = expression.is_negative(&|class| self.classes.is_boolean(class));
+		if !is_negative && self.is_choice_on(&expression, link, nodes, outputs) {
+			return None;
+		}
+		if !self.is_available(&expression, links) {
+			return None;
+		}
+		Some(if is_negative {
+			Replacement::Choice(expression.complement(), [numbers[1], numbers[0]])
+		} else {
+			Replacement::Choice(expression, numbers)
+		})
+	}
+
+	/// Whether a value that is one of two numbers is computed from the condition as it is written here,
+	/// or passed into the region.
+	fn is_choice_on(&mut self, condition: &Expression, link: Link, nodes: &[Node], outputs: &[Vec<Class>]) -> bool {
+		let link = identity_source(nodes, link);
+		if self.classes.constant(outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)]).is_some() || self.is_written(condition, link, nodes, outputs) {
+			return true;
+		}
+		match &nodes[usize::try_from(link.0).unwrap()] {
+			Node::BranchArguments(_) | Node::RepeatArguments(_) | Node::FunctionArguments(_) => true,
+			Node::IntegerBinaryOperation(operation) => {
+				self.is_choice_on(condition, operation.lhs, nodes, outputs) && self.is_choice_on(condition, operation.rhs, nodes, outputs)
+			}
+			Node::Match(matcher) => {
+				let matcher = matcher.lock();
+				let is_constant = |branch: &Arc<Mutex<Branch>>| {
+					let branch = branch.lock();
+					constant_at(&branch.nodes, branch.results().sources[usize::from(link.1)]).is_some()
+				};
+				matcher.branches.iter().all(is_constant) && self.is_written(condition, matcher.condition, nodes, outputs)
+			}
+			_ => false,
+		}
 	}
 
 	/// The condition of a match of two or of a loop's end that is on a path, as a Boolean.
@@ -1519,6 +1675,10 @@ impl Walk {
 					&Replacement::Constant(value) => add(Node::I32(value.cast_signed())),
 					&Replacement::Path(path) => add(Node::Path(Some(path))),
 					Replacement::Expression(expression) => expression.build(&|class| links[&class], &mut add),
+					Replacement::Choice(expression, numbers) => {
+						let condition = expression.build(&|class| links[&class], &mut add);
+						add(Node::Match(choice_between(condition, *numbers)))
+					}
 				};
 				Some((link, new))
 			})
@@ -1571,6 +1731,17 @@ enum Replacement {
 	/// The arm that a match around the region took.
 	Path(u16),
 	Expression(Expression),
+	/// The first number where the expression does not hold, and the second where it does.
+	Choice(Expression, [u32; 2]),
+}
+
+fn choice_between(condition: Link, numbers: [u32; 2]) -> Arc<Mutex<Match>> {
+	Match::create(Vec::new(), condition, |parent, count| {
+		let branch = |number: u32| {
+			Branch::create(Weak::clone(parent), count, |nodes, _| Vec::from([Node::add_i32_into(nodes, number.cast_signed())]))
+		};
+		numbers.map(branch).to_vec()
+	})
 }
 
 /// Applies the rewrites to a function's region and to the regions nested in it, except its functions,
