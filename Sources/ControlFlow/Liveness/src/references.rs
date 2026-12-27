@@ -8,8 +8,8 @@ use control_flow_graph::instruction::{Instruction, Reference};
 pub fn track(references: &mut Vec<Reference>, instructions: &[Instruction]) {
 	references.clear();
 
-	for &instruction in instructions {
-		instruction.for_each_reference(|reference| references.push(reference));
+	for instruction in instructions {
+		instruction.clone().for_each_reference(|reference| references.push(reference));
 	}
 
 	references.sort_unstable();

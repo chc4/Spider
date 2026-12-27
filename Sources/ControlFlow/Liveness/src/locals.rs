@@ -661,7 +661,7 @@ impl LocalTracker {
 	}
 
 	fn handle_instructions(&mut self, instructions: &[Instruction]) {
-		for &instruction in instructions.iter().rev() {
+		for instruction in instructions.iter().rev().cloned() {
 			self.handle_instruction(instruction);
 		}
 	}

@@ -186,7 +186,8 @@ impl GraphBuilder {
 			sources: (empty, empty),
 			function,
 			resources: 0,
-			is_independent: false,
+			effects: None,
+			takes_memories: false,
 		}));
 	}
 

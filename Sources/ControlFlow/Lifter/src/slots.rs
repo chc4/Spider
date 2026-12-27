@@ -279,21 +279,12 @@ impl SlotFile {
 		self.trap = Node::add_trap_into(nodes);
 	}
 
-	fn handle_pre_call(
-		&mut self,
-		nodes: &mut Vec<Node>,
-		closure: Link,
-		from: u16,
-		to: u16,
-	) -> Vec<Link> {
+	/// What a call passes to its callee's body, which the state follows.
+	fn handle_pre_call(&self, closure: Link, from: u16, to: u16) -> Vec<Link> {
 		let mut arguments = Vec::with_capacity(usize::from(to - from) + 2);
 
 		arguments.push(closure);
 		arguments.extend_from_slice(&self.locals[usize::from(from)..usize::from(to)]);
-
-		self.create_fence(nodes);
-
-		arguments.push(self.trap);
 
 		arguments
 	}
@@ -304,49 +295,55 @@ impl SlotFile {
 			sources,
 			function: callee,
 			resources,
-			is_independent,
+			effects,
+			takes_memories,
 		} = instruction;
 
 		let closure = self.locals[usize::from(callee)];
 		let function = operation::Extract::add_into(nodes, closure, 0);
 
-		let mut arguments = self.handle_pre_call(nodes, closure, sources.0, sources.1);
+		let mut arguments = self.handle_pre_call(closure, sources.0, sources.1);
 
-		// the callee's resources: each one's current version goes in before the state, and its
-		// next version comes back after the results
-		let ids: Vec<u16> = (0..64).filter(|id| resources >> id & 1 != 0).collect();
-		let state = arguments.pop().unwrap();
-		for &id in &ids {
-			arguments.push(self.dependencies.get(ReferenceType::Resource, id));
+		if !takes_memories {
+			self.create_fence(nodes);
 		}
-		arguments.push(state);
+
+		// what the callee acts on: each one's current version goes in before the state, and its next
+		// version comes back after the results
+		let resources = (0..64).filter(|id| resources >> id & 1 != 0).map(|id| (ReferenceType::Resource, id));
+		let memories = effects.iter().filter(|_| takes_memories).flat_map(|effects| effects.iter());
+		let acted_on: Vec<(ReferenceType, u16)> =
+			resources.chain(memories.map(|reach| (ReferenceType::Memory, reach.memory))).collect();
+		arguments.extend(acted_on.iter().map(|&(kind, id)| self.dependencies.get(kind, id)));
+		arguments.push(self.trap);
 
 		let results = destinations.1 - destinations.0;
 		let call = operation::Apply::add_into(
 			nodes,
 			function,
 			arguments,
-			results + to_port(ids.len()) + 1,
+			results + to_port(acted_on.len()) + 1,
 		);
 
 		if let Node::Apply(apply) = &mut nodes[usize::try_from(call).unwrap()] {
-			apply.is_independent = is_independent;
+			apply.state_count = to_port(acted_on.len()) + 1;
+			apply.effects = effects;
+			apply.takes_memories = takes_memories;
 		}
 
-		for (k, &id) in ids.iter().enumerate() {
-			self.dependencies.set(
-				ReferenceType::Resource,
-				id,
-				Link(call, results + to_port(k)),
-			);
+		for (k, &(kind, id)) in acted_on.iter().enumerate() {
+			self.dependencies.set(kind, id, Link(call, results + to_port(k)));
 		}
 		let destinations_slots =
 			self.locals[usize::from(destinations.0)..usize::from(destinations.1)].iter_mut();
 		for (port, destination) in (0..).zip(destinations_slots) {
 			*destination = Link(call, port);
 		}
-		self.trap = Link(call, results + to_port(ids.len()));
-		self.create_fence(nodes);
+		self.trap = Link(call, results + to_port(acted_on.len()));
+
+		if !takes_memories {
+			self.create_fence(nodes);
+		}
 	}
 
 	fn handle_integer_unary_operation(
@@ -1311,7 +1308,7 @@ impl SlotFile {
 	}
 
 	pub fn run(&mut self, nodes: &mut Vec<Node>, instructions: &[Instruction]) {
-		for &instruction in instructions {
+		for instruction in instructions.iter().cloned() {
 			self.handle_instruction(nodes, instruction);
 		}
 	}

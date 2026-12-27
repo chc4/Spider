@@ -25,7 +25,6 @@ pub fn state_source(node: &Node, port: u16) -> Option<Link> {
 		| Node::I64(_)
 		| Node::F32(_)
 		| Node::F64(_)
-		| Node::Apply(_)
 		| Node::RefIsNull(_)
 		| Node::IntegerUnaryOperation(_)
 		| Node::IntegerBinaryOperation(_)
@@ -48,6 +47,8 @@ pub fn state_source(node: &Node, port: u16) -> Option<Link> {
 		| Node::TableNew(_)
 		| Node::MemoryNew(_)
 		| Node::Foreign(_) => None,
+
+		Node::Apply(node) => node.state_slot(port).map(|slot| node.arguments[slot]),
 
 		Node::Export(node) => (port == operation::Export::STATE_PORT).then_some(node.value),
 

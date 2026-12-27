@@ -213,14 +213,14 @@ impl CodeBuilder {
 		sources: (u16, u16),
 		function: u16,
 		resources: u64,
-		is_independent: bool,
 	) {
 		let instruction = Instruction::Call(Call {
 			destinations,
 			sources,
 			function,
 			resources,
-			is_independent,
+			effects: None,
+			takes_memories: false,
 		});
 
 		self.instructions.push(instruction);

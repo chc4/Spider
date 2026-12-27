@@ -56,8 +56,5 @@ pub fn is_path(nodes: &[Node], link: Link, argument: &dyn Fn(u16) -> Option<bool
 /// Whether a value of a region is the state that a node leaves, as `is_kind` tells.
 #[must_use]
 pub fn is_state(nodes: &[Node], link: Link, argument: &dyn Fn(u16) -> Option<bool>) -> Option<bool> {
-	is_kind(nodes, link, argument, |node, port| match node {
-		Node::Apply(apply) => port + 1 == apply.result_count,
-		_ => state_source(node, port).is_some(),
-	})
+	is_kind(nodes, link, argument, |node, port| state_source(node, port).is_some())
 }

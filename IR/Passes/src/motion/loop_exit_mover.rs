@@ -278,7 +278,6 @@ fn earlier_state(nodes: &[Node], mut link: Link) -> Option<u16> {
 	loop {
 		link = match &nodes[index(link.0)] {
 			Node::BranchArguments(_) => return Some(link.1),
-			Node::Apply(apply) if link.1 + 1 == apply.result_count => *apply.arguments.last()?,
 			Node::Match(matcher) => {
 				let matcher = matcher.lock();
 				let port = matcher.branches.iter().find_map(|branch| {

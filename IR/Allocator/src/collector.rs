@@ -348,11 +348,9 @@ impl Collector {
 		// code that sees memory classes reads them here, before it may change them
 		let effect = if self.contents.is_empty() { Effect::None } else { policy.effect(node) };
 
-		if let Effect::Clobber { all, classes, .. } = &effect {
-			for class in 0..self.contents.len() {
-				if *all || classes.contains(&u32::try_from(class).unwrap()) {
-					self.observe_value(self.contents[class]);
-				}
+		if let Effect::Clobber { reads, .. } = &effect {
+			for &class in reads {
+				self.observe_value(self.contents[usize::try_from(class).unwrap()]);
 			}
 		}
 
@@ -403,11 +401,9 @@ impl Collector {
 					}
 				}
 			}
-			Effect::Clobber { all, classes, registers } => {
-				for class in 0..self.contents.len() {
-					if all || classes.contains(&u32::try_from(class).unwrap()) {
-						self.redefine(policy, class, None);
-					}
+			Effect::Clobber { writes, registers, .. } => {
+				for class in writes {
+					self.redefine(policy, usize::try_from(class).unwrap(), None);
 				}
 
 				for register in registers {

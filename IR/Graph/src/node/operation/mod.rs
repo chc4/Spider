@@ -1,6 +1,7 @@
 //! Defines core operation nodes and their constructors.
 
 mod conversion;
+mod effects;
 mod host;
 mod memory;
 mod mutable;
@@ -17,6 +18,7 @@ pub use self::{
 		IntegerTransmuteToNumber, IntegerWiden, NumberNarrow, NumberTransmuteToInteger,
 		NumberTruncateToInteger, NumberWiden,
 	},
+	effects::{Bytes, Pointer, Reach},
 	host::{Export, Import},
 	memory::{
 		LoadType, Location, MemoryCopy, MemoryDrop, MemoryFill, MemoryLoad, MemoryNew, MemoryStore,

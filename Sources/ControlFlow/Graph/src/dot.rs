@@ -135,8 +135,8 @@ impl<'inner> Dot<'inner> {
 
 			write!(formatter, "\tN{id} [xlabel = {id}, label = \"")?;
 
-			instructions.iter().try_for_each(|&instruction| {
-				fmt_instruction(instruction, formatter)?;
+			instructions.iter().try_for_each(|instruction| {
+				fmt_instruction(instruction.clone(), formatter)?;
 
 				write!(formatter, "\\l")
 			})?;

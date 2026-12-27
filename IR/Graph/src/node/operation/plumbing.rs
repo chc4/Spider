@@ -6,8 +6,11 @@
 	reason = "macro-generated visitors may not consume every field"
 )]
 
+use alloc::sync::Arc;
+
 use list::resizable::Resizable;
 
+use super::effects::{Bytes, Reach};
 use crate::{Link, Node};
 
 /// A node that passes through its sources unchanged.
@@ -85,9 +88,14 @@ pub struct Apply {
 	pub arguments: Vec<Link>,
 	/// The number of results produced.
 	pub result_count: u16,
-	/// Whether the function acts on no state but what it is given. Its order with other calls matters,
-	/// and its order with the accesses of any memory, table or global does not.
-	pub is_independent: bool,
+	/// How many of its last arguments are states that it acts on. As many of its last results are their
+	/// next versions, in the same order, and the last of all is the state that orders calls.
+	pub state_count: u16,
+	/// What the function may do to each memory it acts on, when that is known.
+	pub effects: Option<Arc<[Reach]>>,
+	/// Whether it is given the memories of its effects, and so has no order with other state. They are
+	/// its states before the last.
+	pub takes_memories: bool,
 }
 
 impl Apply {
@@ -106,7 +114,9 @@ impl Apply {
 			function,
 			arguments,
 			result_count,
-			is_independent: false,
+			state_count: 1,
+			effects: None,
+			takes_memories: false,
 		});
 
 		nodes.push(node);
@@ -120,11 +130,38 @@ impl Apply {
 		self.result_count
 	}
 
+	/// The argument whose next version is the result `port`, if that is a state.
+	#[must_use]
+	pub fn state_slot(&self, port: u16) -> Option<usize> {
+		let from_end = self.result_count.checked_sub(port)?;
+
+		(1..=self.state_count).contains(&from_end).then(|| self.arguments.len() - usize::from(from_end))
+	}
+
+	/// The memories it takes: what it may do to each, the argument that is the memory, and the result
+	/// that is its next version.
+	pub fn memories(&self) -> impl Iterator<Item = (&Reach, usize, u16)> {
+		let taken = if self.takes_memories { self.effects.as_deref() } else { None }.unwrap_or_default();
+
+		(2..).zip(taken.iter().rev()).map(|(from_end, reach)| {
+			(reach, self.arguments.len() - usize::from(from_end), self.result_count - from_end)
+		})
+	}
+
+	/// Whether `bytes` of a memory of its effects may include any of `range`. `constant` gives a link's
+	/// value when that is known.
+	pub fn may_reach(&self, bytes: &Bytes, range: &core::ops::Range<i64>, constant: impl Fn(Link) -> Option<i64>) -> bool {
+		// The first argument is the closure.
+		bytes.may_include(range, |argument| constant(self.arguments[argument + 1]))
+	}
+
 	handle_sources!(
 		(function, link),
 		(arguments, link_list),
 		(result_count, ignore),
-		(is_independent, ignore)
+		(state_count, ignore),
+		(effects, ignore),
+		(takes_memories, ignore)
 	);
 }
 

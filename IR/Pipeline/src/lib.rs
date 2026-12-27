@@ -11,7 +11,7 @@ use ir_passes::{
 	catalog::{OptimizationStages, Optimizations},
 	motion::{HeadControlledLoopInverter, InvariantPortMover, canonicalize_repeat_condition, merge_loops, move_chosen_match, move_loop_exits},
 	normalize::{ConstantIsolator, DeadPortEliminator, TopologicalCompactor, identity},
-	simplify::{CommonNodeEliminator, conditions, control_folder, isle, known_bits, memory_chain, order_weakening, path_numbering},
+	simplify::{CommonNodeEliminator, conditions, control_folder, isle, known_bits, memory_chain, path_numbering},
 };
 
 /// Provide the resolved policy consumed by one optimizer run.
@@ -151,9 +151,6 @@ impl Optimizer {
 		});
 		pass!(optimizations.eliminate_common_nodes, "common-node-eliminator", |this, region| {
 			this.common_node_eliminator.run(region.nodes_mut())
-		});
-		pass!(optimizations.weaken_order, "weaken-order", |_, region| {
-			order_weakening::weaken(region.nodes_mut())
 		});
 		pass!(optimizations.forward_loads_along_chain, "forward-loads", |_, region| {
 			memory_chain::forward_loads(region.nodes_mut())

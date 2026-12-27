@@ -19,13 +19,13 @@ pub enum Effect {
 	/// what the class then holds (a store of a value wider than the location gives
 	/// `None`: the class holds a truncation of it, which is not that value).
 	Store(u32, Option<Link>),
-	/// Code the target cannot see runs here: it may read and then change the given
-	/// memory classes (`all`: every class), and it overwrites the given registers.
+	/// Code the target cannot see runs here. It may read some memory classes and then change some,
+	/// and it overwrites the given registers.
 	Clobber {
-		/// Every memory class.
-		all: bool,
-		/// These memory classes (when not `all`).
-		classes: Vec<u32>,
+		/// The memory classes it may read.
+		reads: Vec<u32>,
+		/// The memory classes it may change.
+		writes: Vec<u32>,
 		/// Physical registers the node overwrites.
 		registers: Vec<u32>,
 	},

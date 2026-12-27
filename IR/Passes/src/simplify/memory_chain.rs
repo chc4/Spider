@@ -25,12 +25,15 @@
 //! every fence sibling must be understood — a buffer read, or a load or store of the same
 //! memory value at a constant offset. Anything else (a call, a cell write, a region
 //! boundary, an access at an unknown offset or of another memory value) stops the walk.
+//!
+//! A call that takes a memory is a step of its chain too, which the walks pass when the call's effects
+//! leave the bytes alone.
 
 use alloc::{
 	collections::{BTreeMap, BTreeSet},
 	sync::Arc,
 };
-use core::{iter, mem};
+use core::{iter, mem, ops::Range};
 
 use hashbrown::HashMap;
 use parking_lot::Mutex;
@@ -62,6 +65,10 @@ struct Access {
 impl Access {
 	const fn overlaps(&self, other: &Self) -> bool {
 		self.offset < other.offset + other.width && other.offset < self.offset + self.width
+	}
+
+	const fn bytes(&self) -> Range<i64> {
+		self.offset..self.offset + self.width
 	}
 
 	const fn same_bytes(&self, other: &Self) -> bool {
@@ -293,6 +300,18 @@ fn walk_back(nodes: &[Node], stores: &HashMap<Link, Vec<Link>>, access: &Access)
 		}
 		if matches!(node_at(nodes, current), Node::Match(_) | Node::Repeat(_)) {
 			return Walk::Output(current);
+		}
+		if let Node::Apply(apply) = node_at(nodes, current) {
+			let Some((reach, slot, _)) = apply.memories().find(|&(_, _, port)| port == current.1) else {
+				return Walk::Unknown;
+			};
+			let previous = identity_source(nodes, apply.arguments[slot]);
+			// a store that the call does not come after may come before what takes its memory
+			if stores.contains_key(&previous) || apply.may_reach(&reach.writes, &access.bytes(), |link| constant(nodes, link)) {
+				return Walk::Unknown;
+			}
+			current = previous;
+			continue;
 		}
 		let Some(sources) = fence_sources(nodes, current) else {
 			return Walk::Unknown;
@@ -1110,12 +1129,26 @@ pub fn eliminate_dead_stores(nodes: &mut [Node]) -> bool {
 
 /// The single fence that consumes `memory` (forwarding it on some port), that port, and the
 /// link it gets the memory value as. The value may reach it through identities (the lifter's
-/// state joins around a call pass every lane through one) and through branches that only carry
-/// it, which are followed; any other consumer lets it escape.
-fn next_fence(nodes: &[Node], users: &[Vec<(u32, Link)>], memory: Link) -> Option<(u32, usize, Link)> {
+/// state joins around a call pass every lane through one), through branches that only carry
+/// it and through calls that do not read `bytes`, which are followed; any other consumer lets it escape.
+fn next_fence(
+	nodes: &[Node],
+	users: &[Vec<(u32, Link)>],
+	accesses: &HashMap<Link, Vec<Link>>,
+	memory: Link,
+	bytes: &Range<i64>,
+) -> Option<(u32, usize, Link)> {
 	let mut found = None;
-	consumers(nodes, users, memory, &mut found, 0).then_some(())?;
+	consumers(&Users { nodes, users, accesses, bytes }, memory, &mut found, 0).then_some(())?;
 	found
+}
+
+/// What [`consumers`] looks through for the readers of some bytes.
+struct Users<'a> {
+	nodes: &'a [Node],
+	users: &'a [Vec<(u32, Link)>],
+	accesses: &'a HashMap<Link, Vec<Link>>,
+	bytes: &'a Range<i64>,
 }
 
 /// The output ports at which every branch of `matcher` returns its argument `slot` unchanged,
@@ -1188,13 +1221,8 @@ fn carried_in(nodes: &[Node], argument: Link) -> Option<Vec<u16>> {
 /// The fences that consume `value` (the memory value, an identity output passing it on, or a
 /// branch output carrying it), into `found`; false when the value escapes or two fences
 /// consume it.
-fn consumers(
-	nodes: &[Node],
-	users: &[Vec<(u32, Link)>],
-	value: Link,
-	found: &mut Option<(u32, usize, Link)>,
-	depth: usize,
-) -> bool {
+fn consumers(of: &Users<'_>, value: Link, found: &mut Option<(u32, usize, Link)>, depth: usize) -> bool {
+	let &Users { nodes, users, accesses, bytes } = of;
 	if depth > WALK_LIMIT {
 		return false;
 	}
@@ -1217,7 +1245,7 @@ fn consumers(
 						return false;
 					};
 					for port in outputs {
-						if !consumers(nodes, users, Link(user, port), found, depth + 1) {
+						if !consumers(of, Link(user, port), found, depth + 1) {
 							return false;
 						}
 					}
@@ -1227,7 +1255,7 @@ fn consumers(
 			Node::Identity(identity) => {
 				for slot in 0..identity.sources.len() {
 					if identity.sources[slot] == link
-						&& !consumers(nodes, users, Link(user, u16::try_from(slot).unwrap()), found, depth + 1)
+						&& !consumers(of, Link(user, u16::try_from(slot).unwrap()), found, depth + 1)
 					{
 						return false;
 					}
@@ -1243,7 +1271,20 @@ fn consumers(
 					return false;
 				}
 			}
-			// anything else lets the memory value escape: region results, calls, aggregates
+			// a call that takes it: it goes on at the call's output, unless something else accesses it here
+			Node::Apply(apply) => {
+				let slot = apply.arguments.iter().position(|argument| *argument == link);
+				let Some((reach, _, port)) = apply.memories().find(|&(_, taken, _)| Some(taken) == slot) else {
+					return false;
+				};
+				if accesses.contains_key(&identity_source(nodes, value))
+					|| apply.may_reach(&reach.reads, bytes, |link| constant(nodes, link))
+					|| !consumers(of, Link(user, port), found, depth + 1)
+				{
+					return false;
+				}
+			}
+			// anything else lets the memory value escape: region results, aggregates
 			_ => return false,
 		}
 	}
@@ -1252,7 +1293,7 @@ fn consumers(
 
 fn overwritten(nodes: &[Node], users: &[Vec<(u32, Link)>], accesses: &HashMap<Link, Vec<Link>>, store: &Access) -> bool {
 	// the store's own fence must order every access to its memory value
-	let Some((mut fence, mut port, _)) = next_fence(nodes, users, store.memory) else {
+	let Some((mut fence, mut port, _)) = next_fence(nodes, users, accesses, store.memory, &store.bytes()) else {
 		return false;
 	};
 	let Some(own_sources) = fence_sources(nodes, Link(fence, 0)) else {
@@ -1263,7 +1304,7 @@ fn overwritten(nodes: &[Node], users: &[Vec<(u32, Link)>], accesses: &HashMap<Li
 	}
 	for _ in 0..WALK_LIMIT {
 		// the memory value the next fence gets (past identities and carrying branches)
-		let Some((next, next_port, memory)) = next_fence(nodes, users, Link(fence, u16::try_from(port).unwrap())) else {
+		let Some((next, next_port, memory)) = next_fence(nodes, users, accesses, Link(fence, u16::try_from(port).unwrap()), &store.bytes()) else {
 			return false;
 		};
 		let Some(next_sources) = fence_sources(nodes, Link(next, 0)) else {

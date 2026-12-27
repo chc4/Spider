@@ -1,3 +1,6 @@
+use alloc::sync::Arc;
+
+use ir_graph::operation::Reach;
 pub use ir_graph::operation::{ExtendType, LoadType, StoreType, integer, number};
 
 /// Reserved local-variable slots used as branch conditions and assignment scratch.
@@ -88,7 +91,7 @@ pub struct F64Constant {
 }
 
 /// A function call instruction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Call {
 	/// The destination register range.
 	pub destinations: (u16, u16),
@@ -99,8 +102,11 @@ pub struct Call {
 	/// The resources the callee acts on (bit i: resource i), each passed in as a state edge and
 	/// its next version taken back (see `ReferenceType::Resource`).
 	pub resources: u64,
-	/// Whether the callee acts on no state but its resources.
-	pub is_independent: bool,
+	/// What the callee may do to each memory it acts on, when that is known.
+	pub effects: Option<Arc<[Reach]>>,
+	/// Whether the call is given only the memories of its effects, instead of being ordered with all
+	/// state.
+	pub takes_memories: bool,
 }
 
 /// A reference null check instruction.
@@ -523,7 +529,7 @@ pub struct DataDrop {
 }
 
 /// An instruction in the control flow graph.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Instruction {
 	/// A local variable assignment.
 	LocalSet(LocalSet),
@@ -767,7 +773,12 @@ impl Instruction {
 			Self::RefFunction(RefFunction { function, .. }) => {
 				handler(Reference::function(function));
 			}
-			Self::Call(Call { resources, .. }) => {
+			Self::Call(Call { resources, ref effects, takes_memories, .. }) => {
+				if takes_memories {
+					for reach in effects.iter().flat_map(|effects| effects.iter()) {
+						handler(Reference::memory(reach.memory));
+					}
+				}
 				for id in 0..64 {
 					if resources >> id & 1 != 0 {
 						handler(Reference::resource(id));
