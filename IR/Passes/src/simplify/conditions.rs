@@ -21,7 +21,6 @@
 
 use alloc::{
 	collections::BTreeMap,
-	rc::Rc,
 	sync::{Arc, Weak},
 };
 use core::{
@@ -53,7 +52,7 @@ use super::{
 };
 use crate::{
 	analysis::interpret::{argument_count, order},
-	motion::chosen_match_mover::decided::{Decision, Decisions, Later},
+	motion::chosen_match_mover::decided::{self, Decision, Decisions},
 	normalize::identity,
 };
 
@@ -266,30 +265,18 @@ impl Classes {
 		self.tables.get(&class).copied()
 	}
 
-	/// What an operation on classes gives when its operands are chosen by one condition. Logic and
-	/// comparisons of nothing but conditions are conditions of their own, which the diagrams simplify.
-	fn computed_table(&self, node: &Node) -> Option<Table> {
-		let (lhs, rhs, is_condition) = match node {
-			Node::IntegerBinaryOperation(operation) if operation.kind == Type::I32 => {
-				let is_logic = matches!(operation.operator, BinaryOperator::And | BinaryOperator::Or | BinaryOperator::ExclusiveOr);
-				(operation.lhs.0, operation.rhs.0, is_logic && self.is_boolean(operation.lhs.0) && self.is_boolean(operation.rhs.0))
-			}
-			Node::IntegerCompareOperation(compare) if compare.kind == Type::I32 => {
-				let is_chosen = [compare.lhs.0, compare.rhs.0].iter().any(|operand| self.tables.contains_key(operand));
-				(compare.lhs.0, compare.rhs.0, !is_chosen)
-			}
-			_ => return None,
-		};
-		if is_condition {
+	/// What an operation gives when its operands are chosen by one condition.
+	fn computed_table(&self, node: &Node, of: impl Fn(Link) -> Class) -> Option<Table> {
+		let &Node::IntegerBinaryOperation(BinaryOperation { lhs, rhs, kind: Type::I32, .. }) = node else {
 			return None;
-		}
-		let (lhs, rhs) = (self.table(lhs)?, self.table(rhs)?);
+		};
+		let (lhs, rhs) = (self.table(of(lhs))?, self.table(of(rhs))?);
 		let condition = match (lhs.condition, rhs.condition) {
 			(Some(lhs), Some(rhs)) if lhs != rhs => return None,
 			(lhs, rhs) => lhs.or(rhs)?,
 		};
 		let number = |row: usize| {
-			let known = |link: Link| Bits::constant(self.table(link.0).expect("each operand has a table").numbers[row]);
+			let known = |link| Bits::constant(self.table(of(link)).expect("each operand has a table").numbers[row]);
 			known_bits::operation(node, 0, known).value()
 		};
 		Some(Table { condition: Some(condition), numbers: [number(0)?, number(1)?] })
@@ -323,7 +310,6 @@ impl Classes {
 	/// outside of the node.
 	fn note_table(&mut self, output: Class, table: Option<Table>, links: &HashMap<Class, Link>) {
 		if let Some(table @ Table { condition: Some(condition), .. }) = table
-			&& !self.is_boolean(output)
 			&& Subjects::of(self, condition).classes().all(|class| links.contains_key(&class))
 		{
 			self.tables.insert(output, table);
@@ -404,19 +390,6 @@ impl Classes {
 		if let Some(&class) = self.by_signature.get(&signature) {
 			return class;
 		}
-		let table = self.computed_table(operation);
-		if let Some(Table { condition: Some(condition), numbers }) = table {
-			let class = match numbers {
-				[0, 1] => Some(condition),
-				[1, 0] => Some(self.negated(condition)),
-				[first, other] if first == other => Some(self.of(&Node::I32(first.cast_signed()), 0)),
-				_ => None,
-			};
-			if let Some(class) = class {
-				self.by_signature.insert(signature, class);
-				return class;
-			}
-		}
 		let definition = match operation {
 			&Node::I32(value) => Definition::Constant(value.cast_unsigned()),
 			&Node::Path(path) => Definition::Path(path),
@@ -447,9 +420,6 @@ impl Classes {
 		let origin = Origin { place: Place::Other, depth: self.depth_over(&operands), port, fingerprint };
 		let class = self.add(origin, definition, bits);
 		self.by_signature.insert(signature, class);
-		if let Some(table) = table {
-			self.tables.insert(class, table);
-		}
 		class
 	}
 }
@@ -1299,17 +1269,6 @@ fn in_range(class: Class, range: &Range<u64>, end: u64, is_signed: bool, holds: 
 	combine(least, greatest, holds)
 }
 
-/// What a walk found of a match.
-struct Left {
-	/// Holding the match keeps its address its own.
-	_matcher: Arc<Mutex<Match>>,
-	/// The condition of a match on an integer.
-	condition: Option<Class>,
-	/// For each output, the condition and what each branch gives.
-	sources: Vec<Vec<Class>>,
-	outputs: Vec<Class>,
-}
-
 /// The conditions a walk has seen and the branches it is in.
 struct Walk {
 	classes: Classes,
@@ -1319,10 +1278,11 @@ struct Walk {
 	paths_taken: Vec<(Class, u16)>,
 	/// The values that conditions of the region are written with and that it is not given.
 	missing: Vec<Class>,
-	/// The matches that the walk has left.
-	left: HashMap<*const Mutex<Match>, Rc<Left>>,
+	/// The condition of each match on an integer that the walk has left. Holding the match keeps its
+	/// address its own.
+	tested: HashMap<*const Mutex<Match>, (Arc<Mutex<Match>>, Class)>,
 	/// Whether matches may move by what their conditions mean. Only regions whose nodes are in order can
-	/// be copied, and `left` is of the graph as the walk found it, so none does after another change.
+	/// be copied, and `tested` is of the graph as the walk found it, so none does after another change.
 	moves_matches: bool,
 }
 
@@ -1415,6 +1375,11 @@ impl Walk {
 					if is_changed {
 						simplified.matches.push(Arc::clone(region));
 					}
+					let matcher = region.lock();
+					if !matcher.is_on_path {
+						self.tested.insert(Arc::as_ptr(region), (Arc::clone(region), class(matcher.condition)));
+					}
+					drop(matcher);
 					let mut results = self.classes.region_outputs(node, &sources, class);
 					for (result, sources) in results.iter_mut().zip(&sources) {
 						let is_boolean = sources[1..].iter().all(|&source| self.classes.is_boolean(source));
@@ -1423,10 +1388,6 @@ impl Walk {
 						let table = self.classes.chosen_table(sources);
 						self.classes.note_table(*result, table, &links);
 					}
-					let matcher = region.lock();
-					let condition = (!matcher.is_on_path).then(|| class(matcher.condition));
-					let left = Left { _matcher: Arc::clone(region), condition, sources, outputs: results.clone() };
-					self.left.insert(Arc::as_ptr(region), Rc::new(left));
 					results
 				}
 				Node::Repeat(region) => {
@@ -1451,7 +1412,13 @@ impl Walk {
 				}
 				Node::FunctionArguments(_) | Node::BranchArguments(_) | Node::RepeatArguments(_) => arguments.to_vec(),
 				Node::Identity(identity) => identity.sources.iter().map(|&source| class(source)).collect(),
-				_ => self.classes.outputs(node, class),
+				_ => {
+					let results = self.classes.outputs(node, class);
+					if let Some(table) = self.classes.computed_table(node, class) {
+						self.classes.tables.insert(results[0], table);
+					}
+					results
+				}
 			};
 			for (port, &class) in (0..).zip(&results) {
 				links.entry(class).or_insert(Link(u32::try_from(id).unwrap(), port));
@@ -1459,7 +1426,7 @@ impl Walk {
 			outputs[id] = results;
 		}
 		if self.moves_matches
-			&& let Some(moved) = self.move_match(nodes, &outputs)
+			&& let Some(moved) = self.move_match(nodes)
 		{
 			simplified.matches.extend(moved.matches);
 			simplified.changed = true;
@@ -1472,70 +1439,58 @@ impl Walk {
 	}
 
 	/// Moves a match that an earlier one decides, and gives the matches that changed.
-	fn move_match(&mut self, nodes: &mut Vec<Node>, outputs: &[Vec<Class>]) -> Option<Simplified> {
+	fn move_match(&mut self, nodes: &mut Vec<Node>) -> Option<Simplified> {
 		(0..nodes.len()).find_map(|id| {
-			let later = Later::of(nodes, id)?;
-			let class = |link: &Link| Link(outputs[usize::try_from(link.0).unwrap()][usize::from(link.1)], 0);
-			let inputs: Vec<Link> = later.inputs().iter().map(class).collect();
-			let earlier = (0..u32::try_from(nodes.len()).unwrap()).filter(|&earlier| usize::try_from(earlier).unwrap() != id);
-			earlier.into_iter().find_map(|earlier| {
-				if !later.is_after(nodes, earlier) {
+			let condition = self.tested_by(&nodes[id])?;
+			let Node::Match(matcher) = &nodes[id] else { unreachable!("only a match has a condition here") };
+			if matcher.lock().branches.len() != 2 || !self.classes.is_boolean(condition) || self.classes.constant(condition).is_some() {
+				return None;
+			}
+			(0..u32::try_from(nodes.len()).unwrap()).filter(|&earlier| usize::try_from(earlier).unwrap() != id).find_map(|earlier| {
+				if !decided::is_after(nodes, id, earlier) {
 					return None;
 				}
-				let decisions = self.decisions(nodes, earlier, &later, &inputs)?;
-				later.move_by(nodes, &decisions)
+				let decisions = self.decisions(nodes, earlier, condition)?;
+				decided::run(nodes, id, &decisions)
 			})
 		})
 	}
 
-	/// What the branches of the match `id` say of a later match, given the classes that its condition is
-	/// computed from around it, if any branch decides it.
-	fn decisions(&mut self, nodes: &[Node], id: u32, later: &Later, inputs: &[Link]) -> Option<Decisions> {
-		let Node::Match(matcher) = &nodes[usize::try_from(id).unwrap()] else {
+	fn tested_by(&self, node: &Node) -> Option<Class> {
+		let Node::Match(matcher) = node else {
 			return None;
 		};
-		let left = Rc::clone(self.left.get(&Arc::as_ptr(matcher))?);
+		self.tested.get(&Arc::as_ptr(matcher)).map(|&(_, condition)| condition)
+	}
+
+	/// What the branches of the match `id` say of `condition`, if any decides it.
+	fn decisions(&mut self, nodes: &[Node], id: u32, condition: Class) -> Option<Decisions> {
+		let node = &nodes[usize::try_from(id).unwrap()];
+		let Node::Match(matcher) = node else {
+			return None;
+		};
+		let tested = self.tested_by(node);
 		let mut is_decided = false;
 		let branches = (0..)
 			.zip(&matcher.lock().branches)
 			.map(|(value, branch)| {
 				let branch = branch.lock();
-				let given = |&Link(class, port): &Link| {
-					let output = left.outputs.iter().position(|&output| output == class);
-					Link(output.map_or(class, |output| left.sources[output][usize::try_from(value).unwrap() + 1]), port)
-				};
-				let inputs: Vec<Link> = inputs.iter().map(given).collect();
-				let condition = later.condition(&inputs, |node| Link(self.classes.of(&node, 0), 0)).0;
-				self.taken.extend(left.condition.map(|condition| (condition, value)));
-				let decision = if let Some(is_taken) = self.decided(condition) {
+				self.taken.extend(tested.map(|tested| (tested, value)));
+				let decision = if let Some(Expression::Constant(taken)) = self.expression(condition) {
 					is_decided = true;
-					Decision::Taken(is_taken)
+					Decision::Taken(taken)
 				} else {
-					let nested = (0..u32::try_from(branch.nodes.len()).unwrap()).find_map(|id| self.decisions(&branch.nodes, id, later, &inputs));
+					let nested = (0..u32::try_from(branch.nodes.len()).unwrap()).find_map(|id| self.decisions(&branch.nodes, id, condition));
 					is_decided |= nested.is_some();
 					nested.map_or(Decision::Open, Decision::Nested)
 				};
-				if left.condition.is_some() {
+				if tested.is_some() {
 					self.taken.pop();
 				}
 				decision
 			})
 			.collect();
 		is_decided.then_some(Decisions { id, branches })
-	}
-
-	/// What a Boolean is in the branches that the walk is in, if they decide it.
-	fn decided(&self, condition: Class) -> Option<bool> {
-		if let Some(value) = self.classes.constant(condition) {
-			return Some(value != 0);
-		}
-		if !self.classes.is_boolean(condition) {
-			return None;
-		}
-		match self.expression(condition)? {
-			Expression::Constant(value) => Some(value),
-			_ => None,
-		}
 	}
 
 	/// Whether a branch changed, and the classes that decide each output: the condition's and the
@@ -1879,7 +1834,7 @@ pub fn simplify(region: &mut Region, moves_matches: bool) -> Simplified {
 		taken: Vec::new(),
 		paths_taken: Vec::new(),
 		missing: Vec::new(),
-		left: HashMap::new(),
+		tested: HashMap::new(),
 		moves_matches,
 	};
 	let arguments = walk.classes.arguments(u16::try_from(argument_count(region.nodes())).unwrap());

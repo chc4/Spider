@@ -747,52 +747,6 @@ proptest! {
 		prop_assert_eq!(inside, outside);
 	}
 
-	/// The first match works in each branch and gives a number, in a branch one that a condition chooses. The
-	/// second match is on the number. The other form works where the first one would give the number.
-	#[test]
-	fn a_match_on_what_the_branches_of_another_compute_is_part_of_them(
-		tests in prop::array::uniform2(comparison_with(ARGUMENTS, constant().boxed())), before in prop::array::uniform2(work(ARGUMENTS)),
-		after in work(ARGUMENTS + 1), offset in 1..5
-	) {
-		let [test, chooses] = tests;
-		let build = |is_inside: bool| Function::create(ARGUMENTS, |nodes, passed| {
-			let add_after = |nodes: &mut Vec<Node>, arguments: u32, value: Link, condition: Link| {
-				let given = (0..ARGUMENTS).map(|port| Link(arguments, port)).chain([value]).collect();
-				let id = Match::add_if_into(
-					nodes,
-					given,
-					condition,
-					|_, arguments| vec![Link(arguments, ARGUMENTS)],
-					|nodes, arguments| vec![after.add(nodes, arguments, ARGUMENTS + 1)],
-				);
-				Link(id, 0)
-			};
-			let condition = test.add(nodes, passed, ARGUMENTS);
-			let id = Match::add_if_into(
-				nodes,
-				(0..ARGUMENTS).map(|port| Link(passed, port)).collect(),
-				condition,
-				|nodes, arguments| vec![before[0].add(nodes, arguments, ARGUMENTS), Node::add_i32_into(nodes, offset)],
-				|nodes, arguments| {
-					let value = before[1].add(nodes, arguments, ARGUMENTS);
-					let chosen = chooses.add(nodes, arguments, ARGUMENTS);
-					let offset = Node::add_i32_into(nodes, offset);
-					let number = BinaryOperation::add_into(nodes, chosen, offset, Type::I32, BinaryOperator::Add);
-					vec![if is_inside { add_after(nodes, arguments, value, chosen) } else { value }, number]
-				},
-			);
-			let number = Node::add_i32_into(nodes, offset + 1);
-			let is_chosen = CompareOperation::add_into(nodes, Link(id, 1), number, Type::I32, CompareOperator::Equal);
-			vec![if is_inside { Link(id, 0) } else { add_after(nodes, passed, Link(id, 0), is_chosen) }]
-		});
-		let [inside, outside] = [true, false].map(|is_inside| {
-			let function = build(is_inside);
-			run(&function, usize::MAX);
-			term(&function)
-		});
-		prop_assert_eq!(inside, outside);
-	}
-
 	/// Two ways lead to one arm, and only one of them has to test whether to work first.
 	#[test]
 	fn a_test_that_an_arm_begins_with_goes_where_it_is_open(

@@ -95,7 +95,7 @@ fn constant_at(nodes: &[Node], link: Link) -> Option<u32> {
 
 /// A value that the condition of a match is computed from.
 #[derive(Clone, Copy)]
-pub(crate) enum Operand {
+enum Operand {
 	/// One of the values that move with the match.
 	Input(usize),
 	/// The result of an earlier step.
@@ -103,7 +103,7 @@ pub(crate) enum Operand {
 }
 
 /// The condition of a match, as the steps that compute it.
-pub(crate) struct Condition {
+struct Condition {
 	/// Each operation and its operands, which the operation's links count.
 	steps: Vec<(Node, Vec<Operand>)>,
 	result: Operand,
@@ -111,7 +111,7 @@ pub(crate) struct Condition {
 
 impl Condition {
 	/// How `link` is computed. The values that it is computed from are added to `inputs`.
-	pub(crate) fn of(nodes: &[Node], link: Link, inputs: &mut Vec<Link>) -> Self {
+	fn of(nodes: &[Node], link: Link, inputs: &mut Vec<Link>) -> Self {
 		let mut steps = Vec::new();
 		let mut seen = HashMap::new();
 		let result = Self::operand(nodes, link, inputs, &mut steps, &mut seen);
@@ -174,15 +174,6 @@ impl Condition {
 
 	/// Adds the nodes that compute the condition from these inputs.
 	fn build(&self, nodes: &mut Vec<Node>, inputs: &[Link]) -> Link {
-		self.build_with(inputs, |node| {
-			nodes.push(node);
-
-			Link(u32::try_from(nodes.len() - 1).unwrap(), 0)
-		})
-	}
-
-	/// The condition of these inputs, where `add` gives the value of each operation.
-	pub(crate) fn build_with(&self, inputs: &[Link], mut add: impl FnMut(Node) -> Link) -> Link {
 		let mut results = Vec::new();
 		let link = |results: &[Link], operand| match operand {
 			Operand::Input(input) => inputs[input],
@@ -193,7 +184,8 @@ impl Condition {
 			let mut operation = operation.duplicate_operation();
 
 			operation.for_each_mut_outer(|operand| *operand = link(&results, operands[index(operand.0)]));
-			results.push(add(operation));
+			results.push(Link(u32::try_from(nodes.len()).unwrap(), 0));
+			nodes.push(operation);
 		}
 
 		link(&results, self.result)
@@ -266,20 +258,16 @@ impl Earlier {
 
 			branch.set_argument_count(argument_count);
 
-			// They stay last, since the branch may be copied next.
-			let results_index = branch.results_index();
-			let Node::BranchResults(mut results) = core::mem::take(&mut branch.nodes[results_index]) else {
-				unreachable!("the results of a branch are its results")
-			};
+			let sources = &branch.results().sources;
 			let inputs: Vec<Link> = self
 				.outputs
 				.iter()
 				.zip(&outside)
-				.map(|(port, outside)| outside.unwrap_or_else(|| results.sources[usize::from(port.unwrap())]))
+				.map(|(port, outside)| outside.unwrap_or_else(|| sources[usize::from(port.unwrap())]))
 				.collect();
+			let results = put(id, &mut branch.nodes, &inputs);
 
-			results.sources.extend(put(id, &mut branch.nodes, &inputs));
-			branch.nodes.push(Node::BranchResults(results));
+			branch.results_mut().sources.extend(results);
 		}
 
 		(first_output..matcher.result_count()).map(|port| Link(self.id, port)).collect()
